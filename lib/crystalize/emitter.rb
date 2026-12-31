@@ -64,6 +64,12 @@ module Crystalize
         end
       end
 
+      # Crystalize compat: Ruby's Float#round rounds halves away from zero;
+      # Crystal's rounds half to even (2.5 -> 2).
+      def _ruby_round(x)
+        (x.abs + 0.5).floor.to_i * (x < 0 ? -1 : 1)
+      end
+
     CRYSTAL
 
     def initialize(inference, require_map: {})
@@ -764,7 +770,13 @@ module Crystalize
       end
 
       # Float#floor/ceil/round return Integer in Ruby, Float in Crystal.
-      if %i[floor ceil round].include?(meth) && args.empty? &&
+      # round also differs on halves: Ruby rounds away from zero,
+      # Crystal to even -- hence the compat helper.
+      if meth == :round && args.empty? && @inf.type(recv).include?(:float)
+        @need_helper = true
+        return ["_ruby_round(#{recv_s})", 100]
+      end
+      if %i[floor ceil].include?(meth) && args.empty? &&
          @inf.type(recv).include?(:float)
         return ["#{recv_s}.#{name}.to_i", 90]
       end

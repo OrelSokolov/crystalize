@@ -176,6 +176,12 @@ class EmitterTest < Minitest::Test
     assert_includes out, "10.0.floor.to_i"
   end
 
+  def test_float_round_uses_compat_helper
+    out = convert("puts 2.5.round")
+    assert_includes out, "_ruby_round(2.5)"
+    assert_includes out, "def _ruby_round(x)"
+  end
+
   def test_integer_floor_untouched
     out = convert("puts 10.floor")
     assert_includes out, "10.floor"
