@@ -9,7 +9,7 @@ module Crystalize
   # and runs ONE shared type inference over all files -- call sites in a
   # driver file refine parameter types inside the library files.
   class ProjectConverter
-    Stats = Struct.new(:written, :refused, :issues, :helper_path) do
+    Stats = Struct.new(:written, :refused, :issues) do
       def success?
         refused.empty?
       end
@@ -22,7 +22,7 @@ module Crystalize
     def initialize(input_dir, output_dir)
       @input = File.expand_path(input_dir)
       @output = File.expand_path(output_dir)
-      @stats = Stats.new([], [], [], nil)
+      @stats = Stats.new([], [], [])
     end
 
     def convert
@@ -52,32 +52,35 @@ module Crystalize
       require_map = build_require_map(parsed)
       inference = Inference.new(parsed.values)
 
-      helper_users = []
       parsed.each do |rel, ast|
         emitter = Emitter.new(inference, require_map: require_map)
         crystal = emitter.emit(ast)
         out_path = File.join(@output, rel.sub(/\.rb\z/, ".cr"))
         FileUtils.mkdir_p(File.dirname(out_path))
         header = "# Crystalized from #{rel} by crystalize #{VERSION}\n"
-        File.write(out_path, header + crystal)
+        req = emitter.needs_ruby? ? %(require "ruby"\n) : ""
+        File.write(out_path, header + req + crystal)
         @stats.written << rel
-        helper_users << [rel, out_path] if emitter.needs_helper?
       end
 
-      # The Ruby-compatible #inspect helper is emitted once at the output
-      # root and required by every file that needs it.
-      unless helper_users.empty?
-        helper_rel = "_crystalize_compat.cr"
-        File.write(File.join(@output, helper_rel), Emitter::INSPECT_HELPER)
-        @stats.helper_path = helper_rel
-        helper_users.each do |rel, out_path|
-          req = crystal_require(File.dirname(rel), "_crystalize_compat")
-          content = File.read(out_path)
-          File.write(out_path, "require \"#{req}\"\n" + content)
-        end
-      end
+      # The output is a runnable Crystal project: shard.yml wires the
+      # ruby.cr compat dependency (shards install && crystal run app.cr).
+      write_shard_yml
 
       @stats
+    end
+
+    def write_shard_yml
+      name = File.basename(@input).downcase.gsub(/[^a-z0-9_-]/, "_")
+      name = "crystalized" if name.empty?
+      File.write(File.join(@output, "shard.yml"), <<~YAML)
+        name: #{name}
+        version: 0.1.0
+        crystal: ">= 1.21.0"
+        dependencies:
+          ruby_cr:
+            github: OrelSokolov/ruby.cr
+      YAML
     end
 
     private

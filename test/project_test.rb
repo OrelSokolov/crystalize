@@ -37,8 +37,8 @@ class ProjectTest < Minitest::Test
 
   def test_cross_file_inference_typed_initialize
     shapes = File.read(File.join(out_dir, "lib", "shapes.cr"))
-    assert_includes shapes, "def initialize(side : Int32)"
-    assert_includes shapes, "def initialize(radius : Int32)"
+    assert_includes shapes, "def initialize(side : Int32 | Int64)"
+    assert_includes shapes, "def initialize(radius : Int32 | Int64)"
   end
 
   def test_cross_file_inference_makes_integer_division
@@ -52,11 +52,12 @@ class ProjectTest < Minitest::Test
     assert_includes stats_cr, "Hash(String, Int32).new(0)"
   end
 
-  def test_compat_helper_emitted_once_and_required
-    helper = File.join(out_dir, "_crystalize_compat.cr")
-    assert File.exist?(helper)
+  def test_shard_yml_written_and_ruby_required
+    assert File.exist?(File.join(out_dir, "shard.yml"))
+    shard = File.read(File.join(out_dir, "shard.yml"))
+    assert_includes shard, "ruby_cr"
     app = File.read(File.join(out_dir, "app.cr"))
-    assert_includes app, %(require "./_crystalize_compat")
+    assert_includes app, %(require "ruby")
   end
 
   def test_refused_project_still_reports

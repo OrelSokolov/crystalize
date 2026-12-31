@@ -1,8 +1,10 @@
 .bundle/
 vendor/bundle/
+lib/
 pkg/
 coverage/
 *.gem
 out/
-.crystal/
 out-project/
+out-text/
+.crystal/

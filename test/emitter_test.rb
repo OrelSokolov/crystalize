@@ -34,7 +34,7 @@ class EmitterTest < Minitest::Test
 
   def test_integer_kernel_call
     out = convert(%(n = Integer("42")))
-    assert_includes out, %(n = "42".to_i)
+    assert_includes out, %(n = Ruby::V2.integer("42"))
   end
 
   def test_symbol_key_hash_literal
@@ -82,10 +82,10 @@ class EmitterTest < Minitest::Test
     assert_includes out, "def f(a, *, k = 2)"
   end
 
-  def test_inspect_uses_compat_helper
+  def test_inspect_uses_ruby_shard
     out = convert("puts x.inspect")
-    assert_includes out, "_ruby_inspect(x)"
-    assert_includes out, "def _ruby_inspect(obj)"
+    assert_includes out, "Ruby::V2.inspect(x)"
+    assert_includes out, %(require "ruby")
   end
 
   def test_empty_array_with_append_is_typed
@@ -142,8 +142,8 @@ class EmitterTest < Minitest::Test
   end
 
   def test_regexp_literal
-    out = convert(%(s.scan(/\\w+/)))
-    assert_includes out, "s.scan(/\\w+/)"
+    out = convert(%(s.gsub(/\\w+/, "x")))
+    assert_includes out, %(s.gsub(/\\w+/, "x"))
   end
 
   def test_comparable_include_gets_type_argument
@@ -151,9 +151,10 @@ class EmitterTest < Minitest::Test
     assert_includes out, "include Comparable(Temp)"
   end
 
-  def test_swapcase_becomes_char_map
+  def test_swapcase_via_shard_core_ext
     out = convert(%("aBc".swapcase))
-    assert_includes out, "chars.map { |c| c.uppercase? ? c.downcase : c.upcase }.join"
+    assert_includes out, %("aBc".swapcase)
+    assert_includes out, %(require "ruby")
   end
 
   def test_center_pad_string_becomes_char
@@ -176,10 +177,37 @@ class EmitterTest < Minitest::Test
     assert_includes out, "10.0.floor.to_i"
   end
 
-  def test_float_round_uses_compat_helper
+  def test_float_round_uses_ruby_shard
     out = convert("puts 2.5.round")
-    assert_includes out, "_ruby_round(2.5)"
-    assert_includes out, "def _ruby_round(x)"
+    assert_includes out, "Ruby::V2.round(2.5)"
+    assert_includes out, %(require "ruby")
+  end
+
+  def test_time_const_routed_to_shard
+    out = convert("t = Time.gm(2026, 1, 2)")
+    assert_includes out, "Ruby::V2::Time.gm(2026, 1, 2)"
+    assert_includes out, %(require "ruby")
+  end
+
+  def test_format_routed_to_shard
+    out = convert(%(format("%<a>05.1f", a: 3.14)))
+    assert_includes out, %(Ruby::V2.format("%<a>05.1f", a: 3.14))
+  end
+
+  def test_catch_throw_routed_to_shard
+    out = convert("catch(:x) do |t|\n  throw(t, 1)\nend")
+    assert_includes out, "Ruby::V2.catch(:x)"
+    assert_includes out, "Ruby::V2.throw(t, 1)"
+  end
+
+  def test_shuffle_random_keyword
+    out = convert("xs.shuffle(random: r)")
+    assert_includes out, "xs.shuffle(r)"
+  end
+
+  def test_scan_routed_to_shard
+    out = convert(%(s.scan(/\w+/)))
+    assert_includes out, "Ruby::V2.scan(s"
   end
 
   def test_respond_to_renamed
@@ -203,11 +231,17 @@ class EmitterTest < Minitest::Test
     assert_includes out, "each_with_object([] of Int32)"
   end
 
-  def test_struct_new_is_refused
+  def test_struct_new_becomes_struct_def
+    out = convert("P = Struct.new(:x, :y)")
+    assert_includes out, "Ruby.struct_def P, x, y"
+    assert_includes out, %(require "ruby")
+  end
+
+  def test_struct_new_with_block_refused
     err = assert_raises(Crystalize::UnsupportedError) do
-      convert("P = Struct.new(:x)")
+      convert("P = Struct.new(:x) do\n  def m\n    1\n  end\nend")
     end
-    assert_match(/Struct\.new/, err.message)
+    assert_match(/Struct\.new with a block/, err.message)
   end
 
   def test_ivar_empty_array_typed_from_pushes

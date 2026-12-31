@@ -19,10 +19,22 @@ module Crystalize
 
     NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash].freeze
     NILABLE_OPERATORS = %i[+ - * / % ** << >> < > <= >=].freeze
+    # Semantic differences are delegated to the ruby.cr shard
+    # (github.com/OrelSokolov/ruby.cr). Ruby::V2 = pre-3.4 semantics,
+    # matching the Ruby the converter itself runs on.
+    SHARD_NS = "Ruby::V2"
+
     CONST_RENAME = {
       "StandardError" => "Exception",
       "RuntimeError" => "Exception",
-      "ZeroDivisionError" => "DivisionByZeroError"
+      "ZeroDivisionError" => "DivisionByZeroError",
+      "Time" => "#{SHARD_NS}::Time",
+      "Date" => "#{SHARD_NS}::Date",
+      "DateTime" => "#{SHARD_NS}::DateTime",
+      "Random" => "#{SHARD_NS}::Random",
+      "Base64" => "#{SHARD_NS}::Base64",
+      "SecureRandom" => "#{SHARD_NS}::SecureRandom",
+      "StringScanner" => "#{SHARD_NS}::StringScanner"
     }.freeze
     METHOD_RENAME = {
       start_with?: "starts_with?",
@@ -48,54 +60,33 @@ module Crystalize
       symbol: "Symbol", char: "Char", nil: "Nil", unknown: nil
     }.freeze
 
-    INSPECT_HELPER = <<~'CRYSTAL'.freeze
-      # Crystalize compat: Ruby-compatible #inspect output.
-      def _ruby_inspect(obj)
-        if obj.is_a?(Hash)
-          "{" + obj.map { |k, v| "#{_ruby_inspect(k)}=>#{_ruby_inspect(v)}" }.join(", ") + "}"
-        elsif obj.is_a?(Array)
-          "[" + obj.map { |e| _ruby_inspect(e) }.join(", ") + "]"
-        elsif obj.is_a?(Char)
-          '"' + obj.to_s + '"'
-        elsif obj.responds_to?(:to_a)
-          # Tuples (Hash#to_a, Array#zip, ...) inspect like Ruby arrays.
-          "[" + obj.to_a.map { |e| _ruby_inspect(e) }.join(", ") + "]"
-        else
-          obj.inspect
-        end
-      end
-
-      # Crystalize compat: Ruby's Float#round rounds halves away from zero;
-      # Crystal's rounds half to even (2.5 -> 2).
-      def _ruby_round(x)
-        (x.abs + 0.5).floor.to_i * (x < 0 ? -1 : 1)
-      end
-
-    CRYSTAL
-
     def initialize(inference, require_map: {})
       @inf = inference
       @require_map = require_map
       @lines = []
       @indent = 0
-      @need_helper = false
+      @need_ruby = false
       @class_stack = []
       @narrowed = []
       @visibility = nil
     end
 
-    def needs_helper?
-      @need_helper
+    # True when the output calls into the ruby.cr shard and needs
+    # `require "ruby"`.
+    def needs_ruby?
+      @need_ruby
     end
 
     def emit(ast)
       stmts(ast)
-      body = @lines.empty? ? "" : @lines.join("\n") + "\n"
-      @need_helper ? INSPECT_HELPER + body : body
+      @lines.empty? ? "" : @lines.join("\n") + "\n"
     end
 
     private
 
+    def ruby_compat!
+      @need_ruby = true
+    end
     def line(text = nil)
       @lines << (text.nil? ? "" : INDENT * @indent + text)
     end
@@ -221,7 +212,22 @@ module Crystalize
     def emit_casgn(node)
       base, name, value = *node
       prefix = base ? const_str(base) + "::" : ""
+      # Point = Struct.new(:x, :y) -> Ruby.struct_def Point, x, y
+      if struct_new_value?(value)
+        members = value.children[2..-1].map { |a| a.children[0] }.join(", ")
+        ruby_compat!
+        line("Ruby.struct_def #{name}, #{members}")
+        return
+      end
       line("#{prefix}#{name} = #{ex(value)}")
+    end
+
+    def struct_new_value?(value)
+      value && value.type == :send && value.children[1] == :new &&
+        value.children[0] && value.children[0].type == :const &&
+        value.children[0].children[0].nil? &&
+        value.children[0].children[1] == :Struct &&
+        value.children[2..-1].all? { |a| a && a.type == :sym }
     end
 
     def emit_op_asgn(node)
@@ -709,8 +715,8 @@ module Crystalize
       end
 
       if meth == :inspect && args.empty?
-        @need_helper = true
-        return ["_ruby_inspect(#{ex(recv)})", 100]
+        ruby_compat!
+        return ["#{SHARD_NS}.inspect(#{ex(recv)})", 100]
       end
 
       name = METHOD_RENAME.fetch(meth, meth).to_s
@@ -754,10 +760,29 @@ module Crystalize
         return [recv_s, 90]
       end
 
-      # String#swapcase does not exist in Crystal (and tr ranges do not
-      # reproduce it); map over chars instead.
+      # Array#shuffle(random: r) / sample(random: r): Ruby takes the RNG
+      # as a keyword, ruby.cr's core_ext takes it positionally.
+      if %i[shuffle sample].include?(meth) && args.size == 1 &&
+         args[0].type == :hash && args[0].children.size == 1 &&
+         args[0].children[0].type == :pair &&
+         args[0].children[0].children[0].type == :sym &&
+         args[0].children[0].children[0].children[0] == :random
+        ruby_compat!
+        return ["#{recv_s}.#{name}(#{ex(args[0].children[0].children[1])})", 90]
+      end
+
+      # String#swapcase exists in Crystal only through ruby.cr core_ext.
       if meth == :swapcase && args.empty?
-        return ["#{recv_s}.chars.map { |c| c.uppercase? ? c.downcase : c.upcase }.join", 90]
+        ruby_compat!
+        return ["#{recv_s}.swapcase", 90]
+      end
+
+      # Ruby's scan returns matched strings; Crystal's returns
+      # MatchData. Route patterns without groups to ruby.cr.
+      if meth == :scan && args.size == 1 && args[0].type == :regexp &&
+         !regexp_has_groups?(args[0])
+        ruby_compat!
+        return ["#{SHARD_NS}.scan(#{recv_s}, #{ex(args[0])})", 100]
       end
 
       # Array#drop(n) -> slice from n to the end.
@@ -770,16 +795,18 @@ module Crystalize
         return ["#{recv_s} >= #{ex(args[0])} && #{recv_s} <= #{ex(args[1])}", 20]
       end
 
-      # Float#floor/ceil/round return Integer in Ruby, Float in Crystal.
-      # round also differs on halves: Ruby rounds away from zero,
-      # Crystal to even -- hence the compat helper.
-      if meth == :round && args.empty? && @inf.type(recv).include?(:float)
-        @need_helper = true
-        return ["_ruby_round(#{recv_s})", 100]
-      end
+      # Float#floor/ceil return Integer in Ruby, Float in Crystal.
       if %i[floor ceil].include?(meth) && args.empty? &&
          @inf.type(recv).include?(:float)
         return ["#{recv_s}.#{name}.to_i", 90]
+      end
+
+      # Float#round: Ruby rounds halves away from zero (and returns
+      # Integer without digits); Crystal rounds to even. ruby.cr fixes.
+      if meth == :round && args.size <= 1 && @inf.type(recv).include?(:float)
+        ruby_compat!
+        digits = args.empty? ? "" : ", #{ex(args[0])}"
+        return ["#{SHARD_NS}.round(#{recv_s}#{digits})", 100]
       end
 
       # center/ljust/rjust take a Char in Crystal, not a String.
@@ -803,7 +830,39 @@ module Crystalize
         end
         return ["raise(#{args_str(args)})", 90]
       when :Integer
+        # String args take the strict Ruby parser from ruby.cr;
+        # non-strings truncate like Ruby's Integer(x).
+        if args.size == 1 && @inf.type(args[0]).include?(:string)
+          ruby_compat!
+          return ["#{SHARD_NS}.integer(#{ex(args[0])})", 100]
+        end
         return ["#{ex(args[0])}.to_i", 90] if args.size == 1
+      when :Float
+        if args.size == 1 && @inf.type(args[0]).include?(:string)
+          ruby_compat!
+          return ["#{SHARD_NS}.float(#{ex(args[0])})", 100]
+        end
+      when :Rational
+        if args.size >= 1 && args.size <= 2
+          ruby_compat!
+          return ["#{SHARD_NS}.rational(#{args_str(args)})", 100]
+        end
+      when :format, :sprintf
+        if !args.empty?
+          ruby_compat!
+          call_args = format_call_args(args)
+          return ["#{SHARD_NS}.#{meth}(#{call_args})", 100]
+        end
+      when :catch
+        if args.size == 1
+          ruby_compat!
+          return ["#{SHARD_NS}.catch(#{ex(args[0])})", 90]
+        end
+      when :throw
+        if args.size >= 1
+          ruby_compat!
+          return ["#{SHARD_NS}.throw(#{args_str(args)})", 90]
+        end
       when :include, :extend
         # Crystal needs the type argument: include Comparable(T).
         if meth == :include && args.size == 1 && args[0].type == :const &&
@@ -817,11 +876,31 @@ module Crystalize
         if (mapped = @require_map[node])
           return ["require #{mapped.inspect}", 90]
         end
+        # Ruby-only stdlib requires whose functionality arrives via ruby.cr
+        # (const renaming) are dropped.
+        if meth == :require && args.size == 1 && args[0].type == :str &&
+           %w[date].include?(args[0].children[0])
+          return ["", 90]
+        end
         return ["#{meth} #{args_str(args)}", 90]
       when :proc, :lambda
         return ["#{meth}", 90]
       end
       ["#{meth}#{args.empty? ? "" : "(#{emit_call_args(meth, args)})"}", 90]
+    end
+
+    # format("...", k: v) -- symbol-keyed hashes become Crystal named
+    # arguments, which is what ruby.cr's format(**named) overload takes.
+    def format_call_args(args)
+      if args.size > 1 && args.last.type == :hash && symbol_keyed_hash?(args.last)
+        pos = args[0...-1].map { |a| ex(a) }
+        kw = args.last.children.map do |pair|
+          "#{pair.children[0].children[0]}: #{ex(pair.children[1])}"
+        end
+        (pos + kw).join(", ")
+      else
+        args_str(args)
+      end
     end
 
     def build_operator(recv, meth, arg)
@@ -984,7 +1063,9 @@ module Crystalize
       evidence = @inf.init_param_evidence(@class_stack.last, index)
       return name if evidence.nil? || evidence.empty?
 
-      t = union_type_name(evidence)
+      # Literals type as Int32, ruby.cr's Integer()/promotion as Int64:
+      # accept both.
+      t = evidence == [:int] ? "Int32 | Int64" : union_type_name(evidence)
       t ? "#{name} : #{t}" : name
     end
 
@@ -1182,6 +1263,12 @@ module Crystalize
       "/#{parts.join}/#{flags}"
     end
 
+    def regexp_has_groups?(regexp_node)
+      regexp_node.children[0...-1].any? do |c|
+        c.type == :str && c.children[0].include?("(")
+      end
+    end
+
     def char_literal(ch)
       return "'\\''" if ch == "'"
       return "'\\\\'" if ch == "\\"
@@ -1197,6 +1284,7 @@ module Crystalize
       when :const
         base, name = *node
         renamed = CONST_RENAME.fetch(name.to_s, name.to_s)
+        ruby_compat! if renamed.start_with?("#{SHARD_NS}::")
         base ? "#{const_prefix(base)}#{renamed}" : renamed
       when :cbase
         "::"

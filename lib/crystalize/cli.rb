@@ -59,8 +59,8 @@ module Crystalize
       unless stats.refused.empty?
         STDERR.puts "crystalize: refused #{stats.refused.size} file(s): #{stats.refused.join(", ")}"
       end
-      puts "crystalize: wrote #{stats.written.size} file(s) to #{output}"
-      puts "crystalize: compat helper at #{output}/#{stats.helper_path}" if stats.helper_path
+      puts "crystalize: wrote #{stats.written.size} file(s) and shard.yml to #{output}"
+      puts "crystalize: run with: (cd #{output} && shards install && crystal run <entry>.cr)"
       stats.success? ? 0 : 1
     rescue ArgumentError, Parser::SyntaxError => e
       STDERR.puts "crystalize: #{e.message}"

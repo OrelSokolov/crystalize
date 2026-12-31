@@ -7,6 +7,14 @@ Ruby code and emits equivalent, idiomatic Crystal, so hot code can be
 moved to a compiled, statically typed language without rewriting it by
 hand.
 
+Semantic differences between the languages are not patched inline: they
+are delegated to the [ruby.cr](https://github.com/OrelSokolov/ruby.cr)
+shard (`Ruby::V2` namespace = pre-3.4 Ruby semantics), which reproduces
+Ruby behavior (inspect, Float#round, Integer(), format, Time/Date,
+MT19937 Random, Struct, catch/throw) with parity verified against real
+Ruby. Whatever the shard lacks gets patched there; the converter just
+emits the calls.
+
 This is a complete rewrite of the old `crystalize` gem. The previous
 implementation is preserved in the git history; the new code starts from
 an empty tree.
@@ -37,9 +45,9 @@ Project mode runs one shared type-inference pass over every file:
 call sites in the driver type parameters inside the library files.
 `require_relative` resolves against the requiring file, `require`
 against the project root; unresolved requires (stdlib/gems) pass
-through. The Ruby-compatible `#inspect` helper is emitted once as
-`_crystalize_compat.cr` at the output root and required by the files
-that need it. Files with unsupported constructs are refused with
+through. The output is a runnable Crystal project: `shard.yml` wires
+the `ruby_cr` dependency, files that need compat get
+`require "ruby"`. Files with unsupported constructs are refused with
 file:line diagnostics; the rest of the project still converts.
 
 ## Status
@@ -57,7 +65,10 @@ Metaphone, WhiteSimilarity and PorterStemming modules run with
 byte-identical output, including UTF-8 inputs, regex interpolation
 with constants and mutable-string idioms. RSpec syntax also converts
 onto Crystal's spec DSL (`expect(x).to eq(y)` -> `x.should eq(y)`);
-`let`/`subject` are refused with a clear message.
+`let`/`subject` are refused with a clear message. Fixture
+`examples/23_ruby_shard.rb` covers the ruby.cr surface: Time/Date
+strftime, seeded MT19937 Random, Struct.new -> Ruby.struct_def,
+format/catch/throw, Base64, scan, swapcase.
 
 Implemented so far:
 

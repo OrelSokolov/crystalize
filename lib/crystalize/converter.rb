@@ -22,10 +22,12 @@ module Crystalize
       raise UnsupportedError, issues unless issues.empty?
 
       inference = Inference.new(ast)
-      crystal = Emitter.new(inference).emit(ast)
+      emitter = Emitter.new(inference)
+      crystal = emitter.emit(ast)
 
       header = filename ? "# Crystalized from #{File.basename(filename)} by crystalize #{VERSION}\n" : ""
-      header + crystal
+      req = emitter.needs_ruby? ? %(require "ruby"\n) : ""
+      header + req + crystal
     end
   end
 end

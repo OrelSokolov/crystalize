@@ -49,14 +49,20 @@ module Crystalize
         if UNSUPPORTED_CALLS.include?(method)
           issue(node, "call to ##{method} (runtime dispatch/reflection is not available in Crystal)")
         end
-        if method == :new && const_path_or_nil(node.children[0]) == "Struct"
-          issue(node, "Struct.new (dynamic struct definition; write a Crystal struct/record instead)")
+        if method == :new && node.children[0] &&
+           node.children[0].type == :const && node.children[0].children[1] == :Struct &&
+           node.children[0].children[0].nil? && node.children[2..-1].any? { |a| a.nil? || a.type != :sym }
+          issue(node, "Struct.new with non-symbol members (only member lists convert to Ruby.struct_def)")
         end
       when :block
         call = node.children[0]
         if call.type == :send && call.children[1] == :new &&
            const_path_or_nil(call.children[0]) == "Class"
           issue(node, "Class.new with a body (dynamic class definition is not available in Crystal)")
+        end
+        if call.type == :send && call.children[1] == :new &&
+           const_path_or_nil(call.children[0]) == "Struct"
+          issue(node, "Struct.new with a block (define the struct methods explicitly after Ruby.struct_def)")
         end
         if call.type == :send && call.children[0].nil? &&
            %i[let subject before after around let! its described_class].include?(call.children[1])
