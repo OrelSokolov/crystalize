@@ -18,7 +18,11 @@ module Crystalize
 
     NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash].freeze
     NILABLE_OPERATORS = %i[+ - * / % ** << >>].freeze
-    CONST_RENAME = { "StandardError" => "Exception", "RuntimeError" => "Exception" }.freeze
+    CONST_RENAME = {
+      "StandardError" => "Exception",
+      "RuntimeError" => "Exception",
+      "ZeroDivisionError" => "DivisionByZeroError"
+    }.freeze
     METHOD_RENAME = {
       start_with?: "starts_with?",
       end_with?: "ends_with?",

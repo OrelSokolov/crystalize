@@ -57,6 +57,11 @@ class EmitterTest < Minitest::Test
     assert_includes out, "rescue e : Exception"
   end
 
+  def test_zero_division_error_renamed
+    out = convert("begin\n  f\nrescue ZeroDivisionError => e\n  g\nend")
+    assert_includes out, "rescue e : DivisionByZeroError"
+  end
+
   def test_safe_navigation_becomes_ternary
     out = convert("x&.foo")
     assert_includes out, "(x.nil? ? nil : x.foo)"

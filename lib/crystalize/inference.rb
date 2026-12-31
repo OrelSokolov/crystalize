@@ -138,7 +138,7 @@ module Crystalize
         @pending_proc_name = name.to_s
         walk(value)
         @pending_proc_name = nil
-        assigned = value ? type(value) : [:nil]
+        assigned = value ? type(value) : [:unknown]
         if hash_new_node?(value)
           ht = HashT.new([], [], [], type(value.children[2]), false)
           @hash_new[node] = ht
