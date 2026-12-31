@@ -550,6 +550,17 @@ module Crystalize
       recv_s = nilsafe_recv_str(recv, meth)
       arg_list = emit_call_args(meth, args)
 
+      # RSpec assertion: expect(x).to eq(y) -> x.should eq(y)
+      if %i[to not_to to_not].include?(meth) && recv && recv.type == :send &&
+         recv.children[0].nil? && recv.children[1] == :expect
+        x = recv.children[2]
+        negated = meth != :to
+        matcher = args.empty? ? "be_nil" : ex(args[0], 20)
+        # Parenthesize the subject: `1 + 1.should eq(2)` would bind .should
+        # to the last operand only.
+        return ["#{ex(x, 90)}.should#{negated ? "_not" : ""} #{matcher}", 20]
+      end
+
       # String#swapcase does not exist in Crystal (and tr ranges do not
       # reproduce it); map over chars instead.
       if meth == :swapcase && args.empty?
@@ -600,6 +611,9 @@ module Crystalize
            args[0].children[1] == :Comparable && !@class_stack.empty?
           return ["include Comparable(#{@class_stack.last})", 90]
         end
+        return ["#{meth} #{args_str(args)}", 90]
+      when :require, :require_relative
+        # require is macro syntax in Crystal: no parentheses.
         return ["#{meth} #{args_str(args)}", 90]
       when :proc, :lambda
         return ["#{meth}", 90]

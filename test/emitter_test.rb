@@ -203,4 +203,26 @@ class EmitterTest < Minitest::Test
     out = convert("class S\n  def initialize\n    @items = []\n  end\n\n  def add(x)\n    @items << x\n  end\nend\n\nS.new.add(1)")
     assert_includes out, "@items = [] of Int32"
   end
+
+  def test_require_has_no_parens
+    out = convert(%(require "spec"))
+    assert_includes out, %(require "spec")
+  end
+
+  def test_rspec_expectation_becomes_should
+    out = convert("expect(1 + 1).to eq(2)")
+    assert_includes out, "(1 + 1).should eq(2)"
+  end
+
+  def test_rspec_negated_expectation
+    out = convert("expect(x).not_to eq(2)")
+    assert_includes out, "x.should_not eq(2)"
+  end
+
+  def test_rspec_let_is_refused
+    err = assert_raises(Crystalize::UnsupportedError) do
+      convert(%(describe "X" do\n  let(:y) { 2 }\nend))
+    end
+    assert_match(/RSpec let/, err.message)
+  end
 end

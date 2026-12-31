@@ -58,6 +58,10 @@ module Crystalize
            const_path_or_nil(call.children[0]) == "Class"
           issue(node, "Class.new with a body (dynamic class definition is not available in Crystal)")
         end
+        if call.type == :send && call.children[0].nil? &&
+           %i[let subject before after around let! its described_class].include?(call.children[1])
+          issue(node, "RSpec #{call.children[1]} has no equivalent in Crystal's spec framework")
+        end
       end
 
       node.children.each { |child| scan(child) }
