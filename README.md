@@ -56,7 +56,7 @@ The per-file converter works end to end. Every example in `examples/`
 converts and, when run with `crystal run`, prints exactly the same
 stdout as the Ruby original (`bundle exec rake ladder`):
 
-- 01-22: all convert, run and match stdout.
+- 01-24: all convert, run and match stdout.
 - 16 (dynamic Ruby): refused with line-numbered diagnostics.
 
 Validated on a real gem: the pure-Ruby `text` gem converts as a whole

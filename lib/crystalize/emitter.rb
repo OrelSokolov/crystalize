@@ -161,7 +161,7 @@ module Crystalize
       name, value = *node
       if (ht = @inf.hash_new[node])
         key_t = union_type_name(ht.key_types)
-        val_t = union_type_name(union(ht.values, ht.default))
+        val_t = container_type_name(union(ht.values, ht.default))
         default = value.children[2]
         line("#{name} = Hash(#{key_t}, #{val_t}).new(#{ex(default)})")
         return
@@ -589,7 +589,13 @@ module Crystalize
     def build(node)
       case node.type
       when :int
-        [node.children[0].to_s, 100]
+        v = node.children[0]
+        # Ruby integers are 64-bit: promote literals big enough that
+        # Crystal's Int32 arithmetic could overflow (Crystal already
+        # types literals above Int32::MAX as Int64).
+        s = v.to_s
+        s += "_i64" if v.abs >= 1_048_576 && v.abs <= 2_147_483_647
+        [s, 100]
       when :float
         [node.children[0].to_s, 100]
       when :str
@@ -703,6 +709,31 @@ module Crystalize
         return ["#{recv_s} = #{recv_s}.#{name}#{args.empty? ? "" : "(#{args_str(args)})"}", 5]
       end
 
+      # String#% is Ruby's format(): route through the shard.
+      if meth == :% && args.size == 1 && @inf.type(recv).include?(:string)
+        ruby_compat!
+        return ["#{SHARD_NS}.format(#{ex(recv)}, #{ex(args[0])})", 100]
+      end
+
+      # Integer ** overflows Int32 long before Ruby's 64-bit range ends:
+      # promote the base when the literal result (or the exponent)
+      # proves it.
+      if meth == :"**" && args.size == 1 && args[0].type == :int &&
+         args[0].children[0] >= 0 && @inf.type(recv).include?(:int) &&
+         !@inf.type(recv).include?(:float)
+        exp = args[0].children[0]
+        base_lit = recv.type == :int ? recv.children[0] : nil
+        overflows = if base_lit
+                      (base_lit ** exp) > 2_147_483_647
+                    else
+                      exp >= 31
+                    end
+        if overflows
+          base = base_lit ? "#{recv.children[0]}_i64" : "#{ex(recv, 70)}.to_i64"
+          return ["#{base} ** #{ex(args[0], 70)}", 70]
+        end
+      end
+
       if BINARY.key?(meth) && args.size == 1
         return build_operator(recv, meth, args[0])
       end
@@ -778,11 +809,12 @@ module Crystalize
       end
 
       # Ruby's scan returns matched strings; Crystal's returns
-      # MatchData. Route patterns without groups to ruby.cr.
-      if meth == :scan && args.size == 1 && args[0].type == :regexp &&
-         !regexp_has_groups?(args[0])
+      # MatchData. Patterns without groups give flat strings; with
+      # groups Ruby yields arrays of captures. Both go to ruby.cr.
+      if meth == :scan && args.size == 1 && args[0].type == :regexp
         ruby_compat!
-        return ["#{SHARD_NS}.scan(#{recv_s}, #{ex(args[0])})", 100]
+        method = regexp_has_groups?(args[0]) ? "scan_groups" : "scan"
+        return ["#{SHARD_NS}.#{method}(#{recv_s}, #{ex(args[0])})", 100]
       end
 
       # Array#drop(n) -> slice from n to the end.
@@ -912,6 +944,13 @@ module Crystalize
       left_s = ex(recv, prec)
       left_s = "#{left_s}.not_nil!" if nilable_operand?(recv, meth)
       right_s = ex(arg, right_assoc ? prec : prec + 1)
+      # Two int literals whose Ruby result overflows Int32: promote.
+      if %i[+ - *].include?(meth) && recv.type == :int && arg.type == :int
+        lv = recv.children[0]
+        rv = arg.children[0]
+        product = meth == :* ? lv * rv : lv + rv * (meth == :- ? -1 : 1)
+        left_s = "#{recv.children[0]}_i64" if product.abs > 2_147_483_647
+      end
       ["#{left_s} #{op} #{right_s}", prec]
     end
 
@@ -1203,7 +1242,7 @@ module Crystalize
     def emit_array(node)
       if node.children.empty?
         at = @inf.arr_typed[node]
-        t = at ? union_type_name(at.elem - [:unknown]) : nil
+        t = at ? container_type_name(at.elem - [:unknown]) : nil
         raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
         return "[] of #{t}"
       end
@@ -1216,7 +1255,7 @@ module Crystalize
           keys = ht.key_types - [:unknown]
           key_t = union_type_name(keys.empty? ? [:symbol] : keys)
           vals = union(ht.values, [:nil]) - [:unknown]
-          val_t = union_type_name(vals) || "Nil"
+          val_t = container_type_name(vals) || "Nil"
           return "{} of #{key_t} => #{val_t}"
         end
         raise UnsupportedError, "cannot infer the types of an empty hash literal (line #{line_of(node)})"
@@ -1328,6 +1367,13 @@ module Crystalize
 
     def union(a, b)
       Array(a) | Array(b)
+    end
+
+    # Int containers type as Int64: Ruby ints are 64-bit, and Int32
+    # literals widen automatically on push/assignment.
+    def container_type_name(union)
+      return "Int64" if union == [:int]
+      union_type_name(union)
     end
 
     def line_of(node)

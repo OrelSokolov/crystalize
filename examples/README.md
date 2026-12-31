@@ -27,3 +27,7 @@ Levels:
   subjectless case, Integer helpers, String#%, each_with_object.
 - 22 (level 3): operator methods (def []/<</==), @ivar typing from
   usage, nested modules and classes, tap.
+- 23 (level 3): the ruby.cr compat surface -- Time/Date, seeded
+  MT19937 Random, Struct, format, catch/throw, Base64, scan.
+- 24 (level 4): integer width (64-bit promotion), String#% through
+  format, scan with capture groups.

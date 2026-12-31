@@ -90,12 +90,12 @@ class EmitterTest < Minitest::Test
 
   def test_empty_array_with_append_is_typed
     out = convert("arr = []\narr << 1")
-    assert_includes out, "arr = [] of Int32"
+    assert_includes out, "arr = [] of Int64"
   end
 
   def test_hash_with_default_is_typed
     out = convert("counts = Hash.new(0)\ncounts[\"a\"] += 1")
-    assert_includes out, "counts = Hash(String, Int32).new(0)"
+    assert_includes out, "counts = Hash(String, Int64).new(0)"
   end
 
   def test_modifier_if_on_nilable_var
@@ -215,6 +215,41 @@ class EmitterTest < Minitest::Test
     assert_includes out, "x.responds_to?(:foo)"
   end
 
+  def test_large_int_literal_promoted
+    out = convert("big = 1_000_000_000")
+    assert_includes out, "big = 1000000000_i64"
+  end
+
+  def test_int_literal_overflow_promoted
+    out = convert("puts 500_000 * 100_000")
+    assert_includes out, "500000_i64 * 100000"
+  end
+
+  def test_pow_promoted_by_result
+    out = convert("puts 10 ** 18")
+    assert_includes out, "10_i64 ** 18"
+  end
+
+  def test_pow_small_untouched
+    out = convert("puts 2 ** 10")
+    assert_includes out, "2 ** 10"
+  end
+
+  def test_string_percent_routed_to_format
+    out = convert(%(puts "%d items" % 5))
+    assert_includes out, %(Ruby::V2.format("%d items", 5))
+  end
+
+  def test_scan_with_groups_routed
+    out = convert(%(p "a=b".scan(/(\\w)=(\\w)/)))
+    assert_includes out, "Ruby::V2.scan_groups"
+  end
+
+  def test_int_containers_typed_int64
+    out = convert("arr = []\narr << 1")
+    assert_includes out, "arr = [] of Int64"
+  end
+
   def test_integer_floor_untouched
     out = convert("puts 10.floor")
     assert_includes out, "10.floor"
@@ -228,7 +263,7 @@ class EmitterTest < Minitest::Test
 
   def test_each_with_object_memo_from_argument
     out = convert("r = [1].each_with_object([]) { |i, acc| acc << i }")
-    assert_includes out, "each_with_object([] of Int32)"
+    assert_includes out, "each_with_object([] of Int64)"
   end
 
   def test_struct_new_becomes_struct_def
@@ -246,7 +281,7 @@ class EmitterTest < Minitest::Test
 
   def test_ivar_empty_array_typed_from_pushes
     out = convert("class S\n  def initialize\n    @items = []\n  end\n\n  def add(x)\n    @items << x\n  end\nend\n\nS.new.add(1)")
-    assert_includes out, "@items = [] of Int32"
+    assert_includes out, "@items = [] of Int64"
   end
 
   def test_require_has_no_parens
