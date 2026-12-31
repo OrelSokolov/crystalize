@@ -115,4 +115,49 @@ class EmitterTest < Minitest::Test
     end
     assert_match(/method_missing/, err.message)
   end
+
+  def test_detect_renamed_to_find
+    out = convert("items.detect { |i| i > 1 }")
+    assert_includes out, "items.find"
+  end
+
+  def test_take_renamed_to_first
+    out = convert("items.take(2)")
+    assert_includes out, "items.first(2)"
+  end
+
+  def test_drop_becomes_slice
+    out = convert("items.drop(2)")
+    assert_includes out, "items[2..-1]"
+  end
+
+  def test_hash_key_renamed
+    out = convert("h.key?(:a)")
+    assert_includes out, "h.has_key?(:a)"
+  end
+
+  def test_regexp_literal
+    out = convert(%(s.scan(/\\w+/)))
+    assert_includes out, "s.scan(/\\w+/)"
+  end
+
+  def test_comparable_include_gets_type_argument
+    out = convert("class Temp\n  include Comparable\n  def <=>(other)\n    0\n  end\nend")
+    assert_includes out, "include Comparable(Temp)"
+  end
+
+  def test_swapcase_becomes_char_map
+    out = convert(%("aBc".swapcase))
+    assert_includes out, "chars.map { |c| c.uppercase? ? c.downcase : c.upcase }.join"
+  end
+
+  def test_center_pad_string_becomes_char
+    out = convert(%(s.center(23, ".")))
+    assert_includes out, %(s.center(23, '.'))
+  end
+
+  def test_call_site_evidence_types_def_params
+    out = convert("def f(x)\n  x / 2\nend\n\nf(10)")
+    assert_includes out, "x // 2"
+  end
 end

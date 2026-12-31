@@ -21,3 +21,5 @@ Levels:
   analysis and type inference territory.
 - 16 (level 5): dynamic metaprogramming -- detect and report; convert
   only via pattern rewrites or macros.
+- 17-20 (level 3+): the stdlib deep dive -- Enumerable, String/Hash
+  API, Comparable; renames, arity changes and call-site typing.

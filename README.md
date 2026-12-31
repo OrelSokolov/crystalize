@@ -37,7 +37,7 @@ The per-file converter works end to end. Every example in `examples/`
 converts and, when run with `crystal run`, prints exactly the same
 stdout as the Ruby original (`bundle exec rake ladder`):
 
-- 01-15: all convert, run and match stdout.
+- 01-20: all convert, run and match stdout.
 - 16 (dynamic Ruby): refused with line-numbered diagnostics.
 
 Implemented so far:
@@ -49,11 +49,14 @@ Implemented so far:
 - Type-driven rewrites: integer `/` -> `//`, `[] of T` for empty
   arrays, `Hash(K, V).new` for default hashes, `.not_nil!` for nilable
   uses, `.as(T)` for union arithmetic, `[]?` for missing hash keys.
-- API/semantic mappings: `starts_with?`/`includes?`, `to_i` for
-  `Integer()`, `getter`/`setter`/`property` for `attr_*`,
-  `rescue e : T` syntax, `StandardError`/`RuntimeError` -> `Exception`,
-  `to_s` -> `to_s(io : IO)`, safe navigation -> explicit ternary,
-  kwargs -> named parameters, `**opts` -> parameters with defaults,
+- API/semantic mappings: `starts_with?`/`includes?`, `find` for
+  `detect`, `has_key?` for `key?`, `first` for `take`, slice for
+  `drop`, `to_i` for `Integer()`, `getter`/`setter`/`property` for
+  `attr_*`, `rescue e : T` syntax, `StandardError`/`RuntimeError` ->
+  `Exception`, `to_s` -> `to_s(io : IO)`, `include Comparable(T)`,
+  safe navigation -> explicit ternary, kwargs -> named parameters,
+  `**opts` -> parameters with defaults, regexp literals, Char pads
+  for `center`/`ljust`/`rjust`, `swapcase` -> char mapping,
   Ruby-compatible `#inspect` output via a small compat helper.
 - Unsupported-construct analyzer (monkey patching, `method_missing`,
   `send`, `define_method`, `eval`, ...): refuses instead of emitting

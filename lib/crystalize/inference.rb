@@ -30,6 +30,7 @@ module Crystalize
       @kwargs_defs = {}     # def node => { kwrest:, keys: [], defaults: {} }
       @kwargs_methods = {}  # method name => true
       @proc_calls = Hash.new { |h, k| h[k] = [] } # var name => [ [union|nil, ...] ]
+      @call_evidence = Hash.new { |h, k| h[k] = [] } # method name => [ [union|nil, ...] ]
       @pending_proc_name = nil
       @hash_new = {}
       @arr_typed = {}
@@ -88,6 +89,9 @@ module Crystalize
         if meth == :call && recv && recv.type == :lvar
           unions = args.map { |a| literal_type(a) }
           @proc_calls[recv.children[0].to_s] << unions
+        elsif meth != :new && (recv.nil? || recv.type == :const)
+          # call-site evidence for user-defined method parameters
+          @call_evidence[meth.to_s] << args.map { |a| literal_type(a) }
         end
       end
       node.children.each { |child| pre_scan(child) }
@@ -121,9 +125,10 @@ module Crystalize
         walk_def(node)
       when :defs
         name, args_node, body = node.children[1], node.children[2], node.children[3]
-        @defs[name.to_s] ||= node
+        mname = name.to_s
+        @defs[mname] ||= node
         push_scope
-        seed_args(args_node)
+        seed_args(args_node, mname)
         walk(body)
         pop_scope
         @t[node] = body ? type(body) : [:nil]
@@ -287,7 +292,7 @@ module Crystalize
       @t[node] = [:unknown] # provisional; set below after body walk
 
       push_scope
-      seed_args(args_node)
+      seed_args(args_node, mname)
       prev_def = @current_def
       prev_returns = @returns
       @current_def = node
@@ -299,16 +304,27 @@ module Crystalize
       pop_scope
     end
 
-    def seed_args(args_node)
-      args_node.children.each do |a|
+    def seed_args(args_node, mname = nil)
+      args_node.children.each_with_index do |a, index|
         case a.type
         when :arg, :kwarg, :restarg, :kwrestarg, :blockarg
-          scope_set(a.children[0].to_s, [:unknown])
+          t = [:unknown]
+          if a.type == :arg && mname
+            t = param_evidence(mname, index)
+          end
+          scope_set(a.children[0].to_s, t)
         when :optarg, :kwoptarg
           walk(a.children[1])
           scope_set(a.children[0].to_s, type(a.children[1]))
         end
       end
+    end
+
+    # Union of literal argument types at known call sites for one parameter.
+    def param_evidence(mname, index)
+      sites = @call_evidence[mname]
+      unions = sites.map { |site| site[index] }.compact
+      unions.empty? ? [:unknown] : union_all(unions)
     end
 
     def walk_block(node)

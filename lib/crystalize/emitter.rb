@@ -23,8 +23,15 @@ module Crystalize
       start_with?: "starts_with?",
       end_with?: "ends_with?",
       length: "size",
-      include?: "includes?"
+      include?: "includes?",
+      detect: "find",
+      key?: "has_key?",
+      value?: "has_value?",
+      member?: "includes?",
+      take: "first",
+      swapcase: "swapcase" # handled specially in build_send
     }.freeze
+    CHAR_PAD_METHODS = %i[center ljust rjust].freeze
     ATTR_MAP = { attr_reader: "getter", attr_writer: "setter", attr_accessor: "property" }.freeze
 
     TYPE_NAMES = {
@@ -41,6 +48,9 @@ module Crystalize
           "[" + obj.map { |e| _ruby_inspect(e) }.join(", ") + "]"
         elsif obj.is_a?(Char)
           '"' + obj.to_s + '"'
+        elsif obj.responds_to?(:to_a)
+          # Tuples (Hash#to_a, Array#zip, ...) inspect like Ruby arrays.
+          "[" + obj.to_a.map { |e| _ruby_inspect(e) }.join(", ") + "]"
         else
           obj.inspect
         end
@@ -452,6 +462,8 @@ module Crystalize
         ["#{ex(node.children[0], 11)}..#{ex(node.children[1], 10)}", 10]
       when :erange
         ["#{ex(node.children[0], 11)}...#{ex(node.children[1], 10)}", 10]
+      when :regexp
+        [emit_regexp(node), 100]
       when :array
         [emit_array(node), 100]
       when :hash
@@ -513,6 +525,24 @@ module Crystalize
       name = METHOD_RENAME.fetch(meth, meth).to_s
       recv_s = nilsafe_recv_str(recv, meth)
       arg_list = emit_call_args(meth, args)
+
+      # String#swapcase does not exist in Crystal (and tr ranges do not
+      # reproduce it); map over chars instead.
+      if meth == :swapcase && args.empty?
+        return ["#{recv_s}.chars.map { |c| c.uppercase? ? c.downcase : c.upcase }.join", 90]
+      end
+
+      # Array#drop(n) -> slice from n to the end.
+      if meth == :drop && args.size == 1 && args[0].type == :int
+        return ["#{recv_s}[#{args[0].children[0]}..-1]", 90]
+      end
+
+      # center/ljust/rjust take a Char in Crystal, not a String.
+      if CHAR_PAD_METHODS.include?(meth) && args.size == 2 && args[1].type == :str &&
+         args[1].children[0].length == 1
+        arg_list = "#{ex(args[0])}, #{char_literal(args[1].children[0])}"
+      end
+
       if meth.to_s =~ /\A[a-zA-Z_]\w*=\z/ && args.size == 1
         # attribute writer call: obj.width = 8
         return ["#{recv_s}.#{name.sub(/=\z/, "")} = #{ex(args[0])}", 90]
@@ -530,6 +560,11 @@ module Crystalize
       when :Integer
         return ["#{ex(args[0])}.to_i", 90] if args.size == 1
       when :include, :extend
+        # Crystal needs the type argument: include Comparable(T).
+        if meth == :include && args.size == 1 && args[0].type == :const &&
+           args[0].children[1] == :Comparable && !@class_stack.empty?
+          return ["include Comparable(#{@class_stack.last})", 90]
+        end
         return ["#{meth} #{args_str(args)}", 90]
       when :proc, :lambda
         return ["#{meth}", 90]
@@ -835,6 +870,18 @@ module Crystalize
 
     def escape_dstr_part(s)
       s.to_s.gsub(/[\\"]/) { |m| "\\#{m}" }
+    end
+
+    def emit_regexp(node)
+      pattern = node.children[0].children[0].to_s
+      flags = node.children[1] ? node.children[1].children.map(&:to_s).join : ""
+      "/#{pattern}/#{flags}"
+    end
+
+    def char_literal(ch)
+      return "'\\''" if ch == "'"
+      return "'\\\\'" if ch == "\\"
+      "'" + ch + "'"
     end
 
     def emit_defined(node)
