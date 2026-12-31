@@ -40,6 +40,14 @@ stdout as the Ruby original (`bundle exec rake ladder`):
 - 01-22: all convert, run and match stdout.
 - 16 (dynamic Ruby): refused with line-numbered diagnostics.
 
+Validated on a real gem: four modules of the pure-Ruby `text` gem
+(Levenshtein, Soundex, Metaphone, WhiteSimilarity, PorterStemming)
+convert and run with byte-identical output, including UTF-8 inputs,
+regex interpolation with constants and mutable-string idioms. RSpec
+syntax also converts onto Crystal's spec DSL
+(`expect(x).to eq(y)` -> `x.should eq(y)`); `let`/`subject` are
+refused with a clear message.
+
 Implemented so far:
 
 - AST pipeline (parser gem -> analysis -> emitter), no regex rewriting.
