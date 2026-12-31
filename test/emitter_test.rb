@@ -193,4 +193,9 @@ class EmitterTest < Minitest::Test
     end
     assert_match(/Struct\.new/, err.message)
   end
+
+  def test_ivar_empty_array_typed_from_pushes
+    out = convert("class S\n  def initialize\n    @items = []\n  end\n\n  def add(x)\n    @items << x\n  end\nend\n\nS.new.add(1)")
+    assert_includes out, "@items = [] of Int32"
+  end
 end

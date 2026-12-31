@@ -23,6 +23,7 @@ module Crystalize
     def initialize(ast)
       @t = {}
       @scopes = [{}]
+      @ivars = {} # ivar name => union of assigned types (flat, file-wide)
       @class_stack = []
       @class_super = {}
       @init_calls = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
@@ -89,7 +90,7 @@ module Crystalize
         if meth == :call && recv && recv.type == :lvar
           unions = args.map { |a| literal_type(a) }
           @proc_calls[recv.children[0].to_s] << unions
-        elsif meth != :new && (recv.nil? || recv.type == :const)
+        elsif meth != :new && !args.empty?
           # call-site evidence for user-defined method parameters
           @call_evidence[meth.to_s] << args.map { |a| literal_type(a) }
         end
@@ -148,10 +149,13 @@ module Crystalize
       when :lvar
         @t[node] = scope_get(node.children[0].to_s)
       when :ivasgn
+        name = node.children[0].to_s
         walk(node.children[1])
-        @t[node] = [:unknown]
+        assigned = node.children[1] ? type(node.children[1]) : [:nil]
+        @ivars[name] = union(@ivars[name] || [], assigned)
+        @t[node] = assigned
       when :ivar
-        @t[node] = [:unknown]
+        @t[node] = @ivars[node.children[0].to_s] || [:unknown]
       when :casgn
         walk(node.children[2])
         @t[node] = type(node.children[2])

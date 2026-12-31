@@ -25,3 +25,5 @@ Levels:
   API, Comparable; renames, arity changes and call-site typing.
 - 21 (level 3): odds and ends -- heredocs, loop modifiers,
   subjectless case, Integer helpers, String#%, each_with_object.
+- 22 (level 3): operator methods (def []/<</==), @ivar typing from
+  usage, nested modules and classes, tap.
