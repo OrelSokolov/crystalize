@@ -1,0 +1,23 @@
+# Examples
+
+The development ladder for the converter, ordered by difficulty.
+Each file is a fixture with notes on what it exercises and where
+Ruby and Crystal disagree.
+
+The test loop for every fixture:
+
+    ruby examples/NN_name.rb            # record expected stdout
+    crystalize examples/NN_name.rb out/NN_name.cr
+    crystal run out/NN_name.cr          # stdout must match
+
+Levels:
+
+- 01-05 (level 1): syntax is essentially identical in both languages.
+- 06-10 (level 2): small structural/API differences (typed empty
+  literals, `attr_*`, Char vs String).
+- 11-13 (level 3): blocks and procs, exceptions, inheritance and
+  `case/when` -- real mapping work.
+- 14-15 (level 4): `nil`/union types and keyword arguments -- semantic
+  analysis and type inference territory.
+- 16 (level 5): dynamic metaprogramming -- detect and report; convert
+  only via pattern rewrites or macros.

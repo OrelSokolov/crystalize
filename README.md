@@ -1,41 +1,61 @@
-# Crystalize ![](https://travis-ci.org/OrelSokolov/crystalize.svg?branch=master)
+# Crystalize
 
-![Logo](crystalize-logo.png)
+A **Ruby to Crystal source-to-source converter, written in Ruby**.
 
-Crystalize is gem which helps to migrate your Ruby app to Crystal lang.
-It is not Ruby to Crystal converter. It just helps to automate some things. 
-**This gem in in early development.**
+Ruby is fast to write, Crystal is fast to run. Crystalize takes working
+Ruby code and emits equivalent, idiomatic Crystal, so hot code can be
+moved to a compiled, statically typed language without rewriting it by
+hand.
 
-## Installation
+This is a complete rewrite of the old `crystalize` gem. The previous
+implementation is preserved in the git history; the new code starts from
+an empty tree.
 
-Add this line to your application's Gemfile:
+## Goals
 
-```ruby
-gem 'crystalize'
-```
-
-And then execute:
-
-    $ bundle
-
-Or install it yourself as:
-
-    $ gem install crystalize
+- Convert runnable Ruby into equivalent, compilable, idiomatic Crystal.
+- Work from a real Ruby AST (the `parser` gem) -- never regex rewriting.
+- Recover as much semantics and type information as the AST allows:
+  literals, receivers, arities, assignments, control flow.
+- Add type inference where the AST alone is not enough (planned; not in
+  the first versions).
+- Detect and report code that cannot be converted (monkey patching,
+  `method_missing`, `send`, `eval`, ...) instead of emitting broken
+  Crystal.
 
 ## Usage
 
-TODO: Write usage instructions here
+Early versions convert a single file:
 
-## Development
+    crystalize file.rb file.cr
 
-After checking out the repo, run `bin/setup` to install dependencies. Then, run `rake spec` to run the tests. You can also run `bin/console` for an interactive prompt that will allow you to experiment.
+Whole-project conversion (require graph, multiple files) comes later.
 
-To install this gem onto your local machine, run `bundle exec rake install`. To release a new version, update the version number in `version.rb`, and then run `bundle exec rake release`, which will create a git tag for the version, push git commits and tags, and push the `.gem` file to [rubygems.org](https://rubygems.org).
+## Pipeline
 
-## Contributing
+    file.rb
+      -> (parser gem)   Ruby AST
+      -> semantic pass  what does this code actually mean?
+      -> type analysis  infer types the AST cannot tell us
+      -> emitter        idiomatic Crystal source
+      -> file.cr
 
-Bug reports and pull requests are welcome on GitHub at https://github.com/orelsokolov/crystalize.
+## Development: the examples ladder
+
+`examples/` holds fixtures ordered from trivial to hard:
+
+- **01-05** -- syntax essentially identical in Ruby and Crystal.
+- **06-10** -- small structural and API differences.
+- **11-13** -- real mapping work: blocks, exceptions, inheritance.
+- **14-15** -- `nil`/union types and keyword arguments: semantic
+  analysis territory.
+- **16** -- dynamic Ruby: must be detected and reported, or rewritten
+  with macros.
+
+Each example is a test: run it in Ruby, convert it, run the result in
+Crystal, require identical stdout. Work up the ladder iteratively,
+closing the problems each level exposes before moving on.
 
 ## License
 
-The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
+MIT.
