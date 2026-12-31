@@ -480,6 +480,21 @@ module Crystalize
     def emit_block_stmt(node)
       call, args_node, body = *node
       head = block_head(node)
+      # Ruby's Kernel#loop stops silently on StopIteration (e.g. when
+      # an Enumerator runs dry); Crystal's loop does not.
+      if call.type == :send && call.children[0].nil? && call.children[1] == :loop
+        ruby_compat!
+        line("while true")
+        indent do
+          line("begin")
+          indent { stmts(body) }
+          line("rescue _ex : StopIteration")
+          indent { line("break") }
+          line("end")
+        end
+        line("end")
+        return
+      end
       destructure = destructured_block_params(args_node, call)
       if destructure
         line("#{head} do |__pair|")
@@ -562,6 +577,15 @@ module Crystalize
 
     def array_typed?(node)
       @inf.type(node).any? { |t| t.is_a?(Inference::ArrayT) }
+    end
+
+    # Array-ish receivers for Enumerator wrapping: typed arrays, array
+    # literals, ranges (possibly parenthesized).
+    def arrayish?(node)
+      return false unless node
+      node = node.children[0] if node.type == :begin && node.children.size == 1
+      return true if %i[range irange erange array].include?(node.type)
+      array_typed?(node)
     end
 
     def hash_typed_recv?(recv)
@@ -800,6 +824,26 @@ module Crystalize
          args[0].children[0].children[0].children[0] == :random
         ruby_compat!
         return ["#{recv_s}.#{name}(#{ex(args[0].children[0].children[1])})", 90]
+      end
+
+      # Ruby's .lazy chains map/select/first onto a lazy enumerator;
+      # ruby.cr's eager Enumerator keeps the same results.
+      if meth == :lazy && args.empty? && arrayish?(recv)
+        ruby_compat!
+        return ["#{SHARD_NS}::Enumerator.of(#{ex(recv, 90)})", 90]
+      end
+
+      # Lazy#force materializes; after map/select the chain is an Array.
+      if meth == :force && args.empty? && array_typed?(recv)
+        return ["#{recv_s}.to_a", 90]
+      end
+
+      # Block-less each_slice/each_cons return a Ruby Enumerator with
+      # raising next; wrap the Crystal iterator.
+      if %i[each_slice each_cons].include?(meth) && args.size == 1 &&
+         args[0].type == :int && !@inf.has_block?(node) && arrayish?(recv)
+        ruby_compat!
+        return ["#{SHARD_NS}::Enumerator.of(#{ex(recv, 90)}.#{meth}(#{ex(args[0])}))", 90]
       end
 
       # String#swapcase exists in Crystal only through ruby.cr core_ext.

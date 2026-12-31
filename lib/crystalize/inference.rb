@@ -44,6 +44,7 @@ module Crystalize
       @hash_empty = {}
       @hash_unknown_read = {}
       @proc_info_map = {}
+      @block_calls = {} # call node => has a block attached (Enumerator transforms)
       @current_def = nil
       @returns = []
       pre_scan_defs_and_calls(asts)
@@ -103,6 +104,12 @@ module Crystalize
 
     def module_function?(method_name)
       @module_functions.include?(method_name.to_s)
+    end
+
+    # True when the given call node has a block attached (block-less
+    # Enumerator-returning calls are rewritten).
+    def has_block?(call_node)
+      @block_calls.key?(call_node)
     end
 
     # Dissolved **opts parameters: [key, default-node-or-nil] pairs.
@@ -419,6 +426,7 @@ module Crystalize
 
     def walk_block(node)
       call, args_node, body = node.children
+      @block_calls[call] = true
       walk(call)
 
       recv = call.type == :send ? call.children[0] : nil

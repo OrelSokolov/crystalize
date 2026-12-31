@@ -250,6 +250,27 @@ class EmitterTest < Minitest::Test
     assert_includes out, "arr = [] of Int64"
   end
 
+  def test_lazy_becomes_enumerator
+    out = convert("xs = [1, 2]\nr = xs.lazy.map { |x| x }.first(2)")
+    assert_includes out, "Ruby::V2::Enumerator.of(xs)"
+  end
+
+  def test_blockless_each_slice_wrapped
+    out = convert("xs = [1, 2, 3]\ns = xs.each_slice(2)\nputs s.to_a.inspect")
+    assert_includes out, "Ruby::V2::Enumerator.of(xs.each_slice(2))"
+  end
+
+  def test_block_each_slice_not_wrapped
+    out = convert("xs.each_slice(2) { |s| puts s.inspect }")
+    refute_includes out, "Enumerator"
+  end
+
+  def test_loop_rescues_stop_iteration
+    out = convert("loop do\n  puts e.next\nend")
+    assert_includes out, "while true"
+    assert_includes out, "rescue _ex : StopIteration"
+  end
+
   def test_integer_floor_untouched
     out = convert("puts 10.floor")
     assert_includes out, "10.floor"

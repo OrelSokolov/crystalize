@@ -31,3 +31,4 @@ Levels:
   MT19937 Random, Struct, format, catch/throw, Base64, scan.
 - 24 (level 4): integer width (64-bit promotion), String#% through
   format, scan with capture groups.
+- 25 (level 4): Enumerator, lazy chains, loop/StopIteration.
