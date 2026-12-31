@@ -1,0 +1,11 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+begin
+  require_relative "../lib/crystalize"
+rescue LoadError
+  require "bundler/setup"
+  require_relative "../lib/crystalize"
+end
+
+exit Crystalize::CLI.run(ARGV)

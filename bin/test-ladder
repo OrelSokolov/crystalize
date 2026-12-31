@@ -1,0 +1,85 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The examples ladder: every example in examples/ must convert to Crystal
+# that runs and prints exactly the same stdout as the Ruby original.
+# Files listed in EXPECTED_REFUSE must be refused with diagnostics instead.
+
+ROOT = File.expand_path("..", __dir__)
+EXAMPLES = Dir[File.join(ROOT, "examples", "*.rb")].sort
+OUTDIR = File.join(ROOT, "out")
+EXPECTED_REFUSE = %w[16]
+
+def expected_status(name)
+  EXPECTED_REFUSE.include?(name[/\A\d+/]) ? :refuse : :pass
+end
+
+def first_diff(expected, actual)
+  e = expected.split("\n")
+  a = actual.split("\n")
+  e.each_with_index do |line, i|
+    aline = a[i]
+    return "line #{i + 1}: expected #{line.inspect}, got #{aline.inspect}" if line != aline
+  end
+  "expected #{e.size} lines, got #{a.size}"
+end
+
+require "fileutils"
+FileUtils.mkdir_p(OUTDIR)
+
+failures = []
+passes = []
+refused = []
+unexpected_refusals = []
+unexpected_passes = []
+
+EXAMPLES.each do |rb|
+  name = File.basename(rb, ".rb")
+  out_cr = File.join(OUTDIR, "#{name}.cr")
+  status = expected_status(name)
+
+  ruby_out = `ruby #{rb.inspect} 2>&1`
+
+  conv_out = `ruby #{File.join(ROOT, "bin", "crystalize").inspect} #{rb.inspect} #{out_cr.inspect} 2>&1`
+  converted = $?.success?
+
+  if status == :refuse
+    if converted
+      unexpected_passes << name
+      puts "UNEXPECTED-PASS #{name} (should be refused)"
+    else
+      refused << name
+      puts "REFUSED-OK     #{name}"
+    end
+    next
+  end
+
+  unless converted
+    failures << name
+    puts "FAIL           #{name}"
+    puts conv_out.split("\n").map { |l| "    | #{l}" }
+    next
+  end
+
+  crystal_out = `crystal run #{out_cr.inspect} 2>&1`
+  if crystal_out == ruby_out
+    passes << name
+    puts "PASS           #{name}"
+  else
+    failures << name
+    puts "FAIL           #{name}"
+    if crystal_out =~ /\A\S*error|Error:|error:/ || !$?.success?
+      puts crystal_out.split("\n").first(8).map { |l| "    | #{l}" }
+    else
+      puts "    | #{first_diff(ruby_out, crystal_out)}"
+    end
+  end
+end
+
+puts
+puts "passed: #{passes.size}, failed: #{failures.size}, refused-as-expected: #{refused.size}"
+unless failures.empty?
+  puts "failed examples: #{failures.join(", ")}"
+end
+
+exit(failures.empty? && unexpected_passes.empty? ? 0 : 1)

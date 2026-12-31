@@ -1,0 +1,624 @@
+# frozen_string_literal: true
+
+module Crystalize
+  # A very small type inference pass over the Ruby AST, walking the tree in
+  # source order (so local variable reads see all assignments made before
+  # them, matching Crystal's variable-typing rules closely enough for
+  # rewrites). It records, per node:
+  #
+  #   @t[node]          a type union: base symbols plus ArrayT/HashT/ProcT
+  #   @hash_new         lvasgn nodes whose value is Hash.new(default)
+  #   @arr_typed        empty array literal nodes, merged by later `<<`
+  #   @hash_unknown_read  send(:[]) nodes reading a key absent from a literal
+  #   @proc_info_map    lambda/proc blocks with inferred parameter types
+  #
+  # Base symbols: :int :float :string :bool :nil :symbol :char :unknown
+  class Inference
+    class ArrayT < Struct.new(:elem); end
+    class HashT < Struct.new(:keys, :values, :key_types, :default, :literal); end
+    class ProcT < Struct.new(:params, :ret); end
+
+    attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map
+
+    def initialize(ast)
+      @t = {}
+      @scopes = [{}]
+      @class_stack = []
+      @class_super = {}
+      @init_calls = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
+      @defs = {}
+      @kwargs_defs = {}     # def node => { kwrest:, keys: [], defaults: {} }
+      @kwargs_methods = {}  # method name => true
+      @proc_calls = Hash.new { |h, k| h[k] = [] } # var name => [ [union|nil, ...] ]
+      @pending_proc_name = nil
+      @hash_new = {}
+      @arr_typed = {}
+      @hash_unknown_read = {}
+      @proc_info_map = {}
+      @current_def = nil
+      @returns = []
+      pre_scan(ast)
+      walk(ast)
+    end
+
+    def type(node)
+      @t[node] || [:unknown]
+    end
+
+    def nilable?(node)
+      type(node).include?(:nil)
+    end
+
+    # Union of literal argument types seen at ClassName.new / super call
+    # sites for the given initialize parameter. nil when unknown.
+    def init_param_evidence(class_name, index)
+      @init_calls[class_name][index]
+    end
+
+    def kwargs_method?(method_name)
+      @kwargs_methods.key?(method_name.to_s)
+    end
+
+    # Dissolved **opts parameters: [key, default-node-or-nil] pairs.
+    def kwargs_params(def_node)
+      info = @kwargs_defs[def_node]
+      return [] unless info
+      info[:keys].map { |k| [k, info[:defaults][k]] }
+    end
+
+    # Statements dropped by **opts dissolution (the `k = opts.fetch(:k, d)`
+    # assignments that become named parameters with defaults).
+    def drop_stmt?(node)
+      @kwargs_defs.each_value do |info|
+        drop = info[:defaults][:__drop]
+        return true if drop && drop[node]
+      end
+      false
+    end
+
+    private
+
+    # ---- pre pass: collect proc call evidence and lambda var names ----
+
+    def pre_scan(node)
+      return unless node.is_a?(Parser::AST::Node)
+
+      if node.type == :send
+        recv, meth, *args = node.children
+        if meth == :call && recv && recv.type == :lvar
+          unions = args.map { |a| literal_type(a) }
+          @proc_calls[recv.children[0].to_s] << unions
+        end
+      end
+      node.children.each { |child| pre_scan(child) }
+    end
+
+    # ---- main walk ----
+
+    def walk(node)
+      return unless node.is_a?(Parser::AST::Node)
+
+      case node.type
+      when :class
+        name_node, super_node, body = node.children
+        cname = const_name(name_node)
+        @class_stack << cname
+        @class_super[cname] = const_name(super_node) if super_node
+        push_scope
+        walk(body)
+        pop_scope
+        @class_stack.pop
+        @t[node] = [:unknown]
+      when :module
+        name_node, _body2, body = node.children
+        @class_stack << const_name(name_node)
+        push_scope
+        walk(body)
+        pop_scope
+        @class_stack.pop
+        @t[node] = [:unknown]
+      when :def
+        walk_def(node)
+      when :defs
+        name, args_node, body = node.children[1], node.children[2], node.children[3]
+        @defs[name.to_s] ||= node
+        push_scope
+        seed_args(args_node)
+        walk(body)
+        pop_scope
+        @t[node] = body ? type(body) : [:nil]
+      when :lvasgn
+        name, value = *node
+        @pending_proc_name = name.to_s
+        walk(value)
+        @pending_proc_name = nil
+        assigned = value ? type(value) : [:nil]
+        if hash_new_node?(value)
+          ht = HashT.new([], [], [], type(value.children[2]), false)
+          @hash_new[node] = ht
+          assigned = [ht]
+        end
+        scope_set(name.to_s, assigned)
+        @t[node] = assigned
+      when :lvar
+        @t[node] = scope_get(node.children[0].to_s)
+      when :ivasgn
+        walk(node.children[1])
+        @t[node] = [:unknown]
+      when :ivar
+        @t[node] = [:unknown]
+      when :casgn
+        walk(node.children[2])
+        @t[node] = type(node.children[2])
+      when :send
+        recv, meth, *rest = node.children
+        walk(recv) if recv
+        rest.each { |a| walk(a) }
+        @t[node] = send_type(node, recv, meth, rest)
+        record_kwargs_keys(meth.to_s, rest) if kwargs_method?(meth) && !rest.empty? &&
+                                               rest.last.type == :hash && recv.nil?
+      when :csend
+        recv, _meth, *rest = node.children
+        walk(recv) if recv
+        rest.each { |a| walk(a) }
+        @t[node] = [:nil, :unknown]
+      when :block
+        walk_block(node)
+      when :block_pass
+        @t[node] = [:unknown]
+      when :if
+        cond, t, f = node.children
+        walk(cond)
+        walk(t)
+        walk(f)
+        @t[node] = union(t ? type(t) : [:nil], f ? type(f) : [:nil])
+      when :case
+        node.children.each { |c| walk(c) }
+        bodies = node.children.drop(1)
+                        .map { |w| w && w.type == :when ? w.children.last : w }
+                        .compact
+        @t[node] = union_all(bodies.map { |b| type(b) })
+      when :when
+        node.children.each { |c| walk(c) }
+        @t[node] = type(node.children.last)
+      when :while, :until, :while_post, :until_post
+        node.children.each { |c| walk(c) }
+        @t[node] = [:nil]
+      when :for
+        node.children.each { |c| walk(c) }
+        @t[node] = [:nil]
+      when :begin, :kwbegin
+        node.children.each { |c| walk(c) }
+        @t[node] = node.children.empty? ? [:nil] : type(node.children.last)
+      when :rescue
+        parts = node.children.dup
+        ensure_node = parts.last && parts.last.type == :ensure ? parts.pop : nil
+        bodies = parts.select { |p| p && p.type != :resbody }
+        resbodies = parts.select { |p| p && p.type == :resbody }
+        parts.each { |p| walk(p) }
+        all = bodies + resbodies.map { |r| r.children.last }
+        @t[node] = union_all(all.compact.map { |b| type(b) })
+      when :resbody
+        node.children.each { |c| walk(c) }
+        @t[node] = node.children[2] ? type(node.children[2]) : [:nil]
+      when :ensure
+        node.children.each { |c| walk(c) }
+        @t[node] = node.children[0] ? type(node.children[0]) : [:nil]
+      when :return
+        value = node.children[0]
+        walk(value)
+        vt = value ? type(value) : [:nil]
+        @returns << vt if @current_def
+        @t[node] = vt
+      when :super
+        node.children.each { |a| walk(a) }
+        record_init_call(@class_super[@class_stack.last], node.children)
+        @t[node] = [:unknown]
+      when :zsuper
+        @t[node] = [:unknown]
+      when :yield
+        node.children.each { |a| walk(a) }
+        @t[node] = [:unknown]
+      when :and, :or
+        walk(node.children[0])
+        walk(node.children[1])
+        @t[node] = union(type(node.children[0]), type(node.children[1]))
+      when :op_asgn
+        lhs, _op, value = node.children
+        walk(lhs)
+        walk(value)
+        if lhs.type == :send && lhs.children[1] == :[]
+          ht = type(lhs.children[0]).find { |x| x.is_a?(HashT) }
+          record_write(ht, lhs.children[2], type(value)) if ht
+        end
+        @t[node] = type(value)
+      when :or_asgn, :and_asgn
+        node.children.each { |c| walk(c) }
+        @t[node] = type(node.children[1])
+      when :dstr, :dsym
+        node.children.each { |c| walk(c) }
+        @t[node] = [:string]
+      when :array
+        node.children.each { |c| walk(c) }
+        if node.children.empty?
+          at = ArrayT.new([])
+          @arr_typed[node] = at
+          @t[node] = [at]
+        else
+          @t[node] = [ArrayT.new(union_all(node.children.map { |c| type(c) }))]
+        end
+      when :hash
+        node.children.each { |c| walk(c) }
+        keys = node.children.map { |p| literal_key(p.children[0]) }.compact
+        key_types = union_all(node.children.map { |p| base_key_type(p.children[0]) })
+        values = union_all(node.children.map { |p| type(p.children[1]) })
+        @t[node] = [HashT.new(keys, values, key_types, nil, true)]
+      when :pair
+        node.children.each { |c| walk(c) }
+        @t[node] = [:unknown]
+      when :int
+        @t[node] = [:int]
+      when :float
+        @t[node] = [:float]
+      when :str
+        @t[node] = [:string]
+      when :sym
+        @t[node] = [:symbol]
+      when :true, :false
+        @t[node] = [:bool]
+      when :nil
+        @t[node] = [:nil]
+      when :self, :cbase, :const, :arg, :optarg, :restarg, :kwarg, :kwoptarg,
+           :kwrestarg, :blockarg, :args, :defined?, :sclass, :regexp, :xstr
+        node.children.each { |c| walk(c) }
+        @t[node] = [:unknown]
+      else
+        node.children.each { |c| walk(c) }
+        @t[node] = [:unknown]
+      end
+    end
+
+    def walk_def(node)
+      name, args_node, body = node.children
+      mname = name.to_s
+      @defs[mname] ||= node
+      @kwargs_methods[mname] = true if has_kw_args?(args_node)
+      build_kwargs_info(node, mname, args_node)
+      @t[node] = [:unknown] # provisional; set below after body walk
+
+      push_scope
+      seed_args(args_node)
+      prev_def = @current_def
+      prev_returns = @returns
+      @current_def = node
+      @returns = []
+      walk(body)
+      @t[node] = union_all(@returns + [body ? type(body) : [:nil]])
+      @current_def = prev_def
+      @returns = prev_returns
+      pop_scope
+    end
+
+    def seed_args(args_node)
+      args_node.children.each do |a|
+        case a.type
+        when :arg, :kwarg, :restarg, :kwrestarg, :blockarg
+          scope_set(a.children[0].to_s, [:unknown])
+        when :optarg, :kwoptarg
+          walk(a.children[1])
+          scope_set(a.children[0].to_s, type(a.children[1]))
+        end
+      end
+    end
+
+    def walk_block(node)
+      call, args_node, body = node.children
+      walk(call)
+
+      recv = call.type == :send ? call.children[0] : nil
+      rt = recv ? type(recv) : []
+      ht = rt.find { |x| x.is_a?(HashT) }
+      at = rt.find { |x| x.is_a?(ArrayT) }
+      proc_literal = call.type == :send && call.children[0].nil? &&
+                     %i[lambda proc].include?(call.children[1])
+      param_unions = proc_literal ? proc_param_unions(@pending_proc_name, args_node) : nil
+
+      push_scope
+      args_node.children.each_with_index do |a, i|
+        name = a.children[0].to_s
+        if param_unions && !param_unions[i].empty?
+          scope_set(name, param_unions[i])
+        elsif ht
+          scope_set(name, i.zero? ? hash_key_type(ht) : ht.values)
+        elsif at
+          scope_set(name, at.elem)
+        elsif recv && range_node?(recv)
+          scope_set(name, range_elem_type(recv))
+        elsif recv && %i[int float].include?(recv.type)
+          scope_set(name, [recv.type])
+        else
+          scope_set(name, [:unknown])
+        end
+      end
+      walk(body)
+      pop_scope
+
+      if proc_literal
+        pt = ProcT.new(param_unions, body ? type(body) : [:nil])
+        @proc_info_map[node] = pt
+        @t[node] = [pt]
+      else
+        @t[node] = body ? type(body) : [:nil]
+      end
+    end
+
+    def proc_param_unions(var_name, args_node)
+      sites = var_name ? @proc_calls[var_name] : []
+      count = args_node.children.size
+      (0...count).map do |i|
+        union_all(sites.map { |site| site[i] }.compact)
+      end
+    end
+
+    def send_type(node, recv, meth, rest)
+      if recv.nil?
+        return case meth
+               when :Integer then [:int]
+               when :Float then [:float]
+               when :lambda, :proc, :raise then [:unknown]
+               else
+                 d = @defs[meth.to_s]
+                 d && @t[d] ? @t[d] : [:unknown]
+               end
+      end
+
+      rt = type(recv)
+      case meth
+      when :[]
+        ht = rt.find { |x| x.is_a?(HashT) }
+        return hash_read_type(node, ht, rest[0]) if ht
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        return at.elem if at
+        [:unknown]
+      when :[]=
+        ht = rt.find { |x| x.is_a?(HashT) }
+        if ht
+          record_write(ht, rest[0], type(rest[-1]))
+          return type(rest[-1])
+        end
+        [:unknown]
+      when :<<
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        if at
+          at.elem = union(at.elem, type(rest[0]))
+          return [at]
+        end
+        [:unknown]
+      when :call
+        pt = rt.find { |x| x.is_a?(ProcT) }
+        return pt.ret if pt
+        [:unknown]
+      when :new
+        if recv.type == :const && recv.children[0].nil?
+          record_init_call(recv.children[1].to_s, rest)
+        end
+        [:unknown]
+      when :inspect, :to_s, :upcase, :downcase, :capitalize, :reverse,
+           :strip, :chomp, :join, :gsub, :sub
+        [:string]
+      when :split, :chars
+        [ArrayT.new(meth == :chars ? [:char] : [:string])]
+      when :size, :length, :count, :sum, :first, :last, :max, :round, :to_i
+        [:int]
+      when :dup
+        rt
+      when :fetch
+        ht = rt.find { |x| x.is_a?(HashT) }
+        return union(ht.values, ht.default) if ht
+        [:unknown]
+      when :nil?, :empty?, :even?, :odd?, :zero?, :negative?, :positive?,
+           :include?, :start_with?, :end_with?, :starts_with?, :ends_with?
+        [:bool]
+      else
+        if binary_arith?(meth, rest)
+          arithmetic_type(type(recv), rest[0] ? type(rest[0]) : [])
+        else
+          [:unknown]
+        end
+      end
+    end
+
+    def binary_arith?(meth, rest)
+      %i[+ - * / % **].include?(meth) && rest.size == 1
+    end
+
+    def arithmetic_type(left, right)
+      if left == [:string] && (right == [:string] || right.empty?)
+        return [:string]
+      end
+      if left.include?(:float) || right.include?(:float)
+        return [:float]
+      end
+      return [:int] if left.uniq == [:int] && right.uniq == [:int]
+      [:unknown]
+    end
+
+    def hash_read_type(node, ht, key_node)
+      k = literal_key(key_node)
+      if ht.literal
+        if k && ht.keys.include?(k)
+          ht.values
+        else
+          @hash_unknown_read[node] = true
+          union(ht.values, [:nil])
+        end
+      else
+        union(ht.values, ht.default)
+      end
+    end
+
+    def record_write(ht, key_node, value_type)
+      k = literal_key(key_node)
+      ht.keys << k if k && !ht.keys.include?(k)
+      ht.key_types = union(ht.key_types, base_key_type(key_node))
+      ht.values = union(ht.values, value_type)
+    end
+
+    def record_init_call(class_name, args)
+      return unless class_name
+      args.each_with_index do |a, i|
+        t = type(a)
+        next unless t.size == 1 && t.first.is_a?(Symbol)
+        @init_calls[class_name][i] |= t
+      end
+    end
+
+    # Record kwargs keys seen at a call site, so a dissolved **opts def
+    # learns which named parameters it needs.
+    def record_kwargs_keys(mname, args)
+      def_node = @defs[mname]
+      info = def_node && @kwargs_defs[def_node]
+      return unless info
+      args.last.children.each do |pair|
+        key = pair.children[0]
+        next unless key && key.type == :sym
+        k = key.children[0]
+        info[:keys] << k unless info[:keys].include?(k)
+      end
+    end
+
+    def literal_type(node)
+      case node.type
+      when :int then [:int]
+      when :float then [:float]
+      when :str, :dstr then [:string]
+      when :sym then [:symbol]
+      when :true, :false then [:bool]
+      when :nil then [:nil]
+      when :array
+        elems = node.children.map { |c| literal_type(c) }
+        elems.compact.size == elems.size ? [ArrayT.new(union_all(elems))] : nil
+      else
+        nil
+      end
+    end
+
+    def literal_key(node)
+      case node.type
+      when :sym, :str, :int
+        node.children[0]
+      else
+        nil
+      end
+    end
+
+    def base_key_type(node)
+      case node.type
+      when :sym then [:symbol]
+      when :str then [:string]
+      when :int then [:int]
+      else
+        type(node)
+      end
+    end
+
+    def hash_key_type(ht)
+      ht.key_types.empty? ? [:unknown] : ht.key_types
+    end
+
+    def range_node?(node)
+      %i[range irange erange].include?(node.type)
+    end
+
+    def range_elem_type(node)
+      union(type(node.children[0]), type(node.children[1]))
+    end
+
+    def has_kw_args?(args_node)
+      args_node.children.any? do |a|
+        %i[kwarg kwoptarg kwrestarg].include?(a.type)
+      end
+    end
+
+    def build_kwargs_info(def_node, mname, args_node)
+      kwrest = args_node.children.find { |a| a.type == :kwrestarg }
+      return nil unless kwrest
+      info = { kwrest: kwrest.children[0].to_s, keys: [], defaults: {} }
+      @kwargs_defs[def_node] = info
+      # Collect fetch keys and default values from the body; call-site keys
+      # are appended when the calls are walked.
+      collect_fetches(def_node.children[2], info)
+      info
+    end
+
+    def collect_fetches(node, info)
+      return unless node.is_a?(Parser::AST::Node)
+      if node.type == :lvasgn && node.children[1] &&
+         node.children[1].type == :send &&
+         node.children[1].children[0] &&
+         node.children[1].children[0].type == :lvar &&
+         node.children[1].children[0].children[0].to_s == info[:kwrest] &&
+         node.children[1].children[1] == :fetch
+        key = node.children[1].children[2]
+        if key && key.type == :sym
+          k = key.children[0]
+          info[:keys] << k unless info[:keys].include?(k)
+          info[:defaults][k] ||= node.children[1].children[3]
+          info[:defaults][:__drop] ||= {}
+          info[:defaults][:__drop][node] = true
+        end
+      end
+      node.children.each { |c| collect_fetches(c, info) }
+    end
+
+    def hash_new_node?(value)
+      value && value.type == :send && value.children[1] == :new &&
+        value.children[0] && value.children[0].type == :const &&
+        value.children[0].children[0].nil? &&
+        value.children[0].children[1] == :Hash &&
+        value.children.size == 3
+    end
+
+    # ---- kwargs call-site key recording ----
+
+    # ---- scope helpers ----
+
+    def push_scope
+      @scopes.push({})
+    end
+
+    def pop_scope
+      @scopes.pop
+    end
+
+    def scope_set(name, t)
+      @scopes.last[name] = union(@scopes.last[name] || [], t)
+    end
+
+    def scope_get(name)
+      @scopes.reverse_each do |s|
+        return s[name] if s.key?(name)
+      end
+      [:unknown]
+    end
+
+    def union(a, b)
+      (Array(a) | Array(b))
+    end
+
+    def union_all(lists)
+      lists.reduce([]) { |acc, l| acc | Array(l) }
+    end
+
+    def const_name(node)
+      return "?" unless node
+      if node.type == :const
+        node.children[1].to_s
+      elsif node.type == :cbase
+        ""
+      else
+        const_name(node.children[0])
+      end
+    end
+  end
+end

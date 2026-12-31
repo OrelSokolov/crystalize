@@ -1,0 +1,118 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class EmitterTest < Minitest::Test
+  def convert(src)
+    Crystalize::Converter.convert(src)
+  end
+
+  def test_hello_world
+    out = convert(%(puts "Hello, world"))
+    assert_includes out, %(puts("Hello, world"))
+  end
+
+  def test_integer_division_of_literals
+    out = convert("a = 7 / 2")
+    assert_includes out, "a = 7 // 2"
+  end
+
+  def test_integer_division_of_typed_vars
+    out = convert("count = 4\nputs count / 2")
+    assert_includes out, "count // 2"
+  end
+
+  def test_division_of_unknown_types_stays_float_division
+    out = convert("def f(x)\n  x / 2\nend")
+    assert_includes out, "x / 2"
+  end
+
+  def test_start_with_renamed
+    out = convert(%(s.start_with?("a")))
+    assert_includes out, %(s.starts_with?("a"))
+  end
+
+  def test_integer_kernel_call
+    out = convert(%(n = Integer("42")))
+    assert_includes out, %(n = "42".to_i)
+  end
+
+  def test_symbol_key_hash_literal
+    out = convert("h = { a: 1 }")
+    assert_includes out, "h = {:a => 1}"
+  end
+
+  def test_attr_reader_maps_to_getter
+    out = convert("class A\n  attr_reader :x, :y\nend")
+    assert_includes out, "getter x, y"
+  end
+
+  def test_rescue_becomes_crystal_syntax
+    out = convert("begin\n  f\nrescue Foo => e\n  g\nend")
+    assert_includes out, "rescue e : Foo"
+  end
+
+  def test_standard_error_renamed
+    out = convert("begin\n  f\nrescue StandardError => e\n  g\nend")
+    assert_includes out, "rescue e : Exception"
+  end
+
+  def test_safe_navigation_becomes_ternary
+    out = convert("x&.foo")
+    assert_includes out, "(x.nil? ? nil : x.foo)"
+  end
+
+  def test_raise_two_args
+    out = convert(%(raise ArgumentError, "boom"))
+    assert_includes out, %(raise(ArgumentError.new("boom")))
+  end
+
+  def test_block_pass_symbol
+    out = convert("items.map(&:upcase)")
+    assert_includes out, "items.map(&.upcase)"
+  end
+
+  def test_kwarg_def_gets_starred_params
+    out = convert("def f(a, k: 2)\n  a\nend")
+    assert_includes out, "def f(a, *, k = 2)"
+  end
+
+  def test_inspect_uses_compat_helper
+    out = convert("puts x.inspect")
+    assert_includes out, "_ruby_inspect(x)"
+    assert_includes out, "def _ruby_inspect(obj)"
+  end
+
+  def test_empty_array_with_append_is_typed
+    out = convert("arr = []\narr << 1")
+    assert_includes out, "arr = [] of Int32"
+  end
+
+  def test_hash_with_default_is_typed
+    out = convert("counts = Hash.new(0)\ncounts[\"a\"] += 1")
+    assert_includes out, "counts = Hash(String, Int32).new(0)"
+  end
+
+  def test_modifier_if_on_nilable_var
+    out = convert("s = nil\ns = \"x\"\nputs s.upcase if s")
+    assert_includes out, "puts(s.upcase) if !s.nil?"
+  end
+
+  def test_nilable_arithmetic_gets_not_nil
+    out = convert("c = 1\nc = nil\nc = 3\nputs c + 1")
+    assert_includes out, "puts(c.not_nil! + 1)"
+  end
+
+  def test_to_s_becomes_io_form
+    out = convert("class A\n  def to_s\n    \"hi\"\n  end\nend")
+    assert_includes out, "def to_s(io : IO)"
+    assert_includes out, %(io << "hi")
+  end
+
+  def test_dynamic_ruby_is_refused
+    err = assert_raises(Crystalize::UnsupportedError) do
+      convert(%(def method_missing(name)\n  1\nend))
+    end
+    assert_match(/method_missing/, err.message)
+  end
+end

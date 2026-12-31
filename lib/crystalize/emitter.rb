@@ -1,0 +1,898 @@
+# frozen_string_literal: true
+
+module Crystalize
+  # Emits Crystal source from a Ruby AST (parser-gem node types), consulting
+  # the Inference results for type-driven rewrites.
+  class Emitter
+    INDENT = "  "
+
+    # operator => [precedence, right-assoc?]
+    BINARY = {
+      :"<=>" => [40, false], :"==" => [40, false], :"!=" => [40, false],
+      :"<" => [40, false], :">" => [40, false], :"<=" => [40, false], :">=" => [40, false],
+      :"<<" => [55, false],
+      :+ => [50, false], :- => [50, false],
+      :* => [60, false], :"/" => [60, false], :% => [60, false],
+      :"**" => [70, true]
+    }.freeze
+
+    NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash].freeze
+    NILABLE_OPERATORS = %i[+ - * / % ** << >>].freeze
+    CONST_RENAME = { "StandardError" => "Exception", "RuntimeError" => "Exception" }.freeze
+    METHOD_RENAME = {
+      start_with?: "starts_with?",
+      end_with?: "ends_with?",
+      length: "size",
+      include?: "includes?"
+    }.freeze
+    ATTR_MAP = { attr_reader: "getter", attr_writer: "setter", attr_accessor: "property" }.freeze
+
+    TYPE_NAMES = {
+      int: "Int32", float: "Float64", string: "String", bool: "Bool",
+      symbol: "Symbol", char: "Char", nil: "Nil", unknown: nil
+    }.freeze
+
+    INSPECT_HELPER = <<~'CRYSTAL'.freeze
+      # Crystalize compat: Ruby-compatible #inspect output.
+      def _ruby_inspect(obj)
+        if obj.is_a?(Hash)
+          "{" + obj.map { |k, v| "#{_ruby_inspect(k)}=>#{_ruby_inspect(v)}" }.join(", ") + "}"
+        elsif obj.is_a?(Array)
+          "[" + obj.map { |e| _ruby_inspect(e) }.join(", ") + "]"
+        elsif obj.is_a?(Char)
+          '"' + obj.to_s + '"'
+        else
+          obj.inspect
+        end
+      end
+
+    CRYSTAL
+
+    def initialize(inference)
+      @inf = inference
+      @lines = []
+      @indent = 0
+      @need_helper = false
+      @class_stack = []
+      @narrowed = []
+    end
+
+    def emit(ast)
+      stmts(ast)
+      body = @lines.empty? ? "" : @lines.join("\n") + "\n"
+      @need_helper ? INSPECT_HELPER + body : body
+    end
+
+    private
+
+    def line(text = nil)
+      @lines << (text.nil? ? "" : INDENT * @indent + text)
+    end
+
+    def indent
+      @indent += 1
+      yield
+      @indent -= 1
+    end
+
+    def stmts(node)
+      return if node.nil?
+      if node.type == :begin
+        node.children.each { |c| stmts(c) }
+      elsif @inf.drop_stmt?(node)
+        # dropped by **opts dissolution
+      else
+        stmt(node)
+      end
+    end
+
+    def top_level_decl?(node)
+      %i[def defs class module].include?(node.type) && @indent.zero?
+    end
+
+    def stmt(node)
+      return if node.nil?
+      if node.type == :begin
+        node.children.each { |c| stmt(c) }
+        return
+      end
+      if top_level_decl?(node) && @lines.any? && @lines.last != ""
+        line
+      end
+
+      case node.type
+      when :lvasgn then emit_lvasgn(node)
+      when :ivasgn then line("#{node.children[0]} = #{ex(node.children[1])}")
+      when :casgn  then emit_casgn(node)
+      when :op_asgn then emit_op_asgn(node)
+      when :or_asgn, :and_asgn
+        line("#{assign_target(node.children[0])} #{node.type == :or_asgn ? "||=" : "&&="} #{ex(node.children[1])}")
+      when :def then emit_def(node)
+      when :defs then emit_defs(node)
+      when :class then emit_class(node)
+      when :module then emit_module(node)
+      when :if then emit_if(node)
+      when :while, :while_post then emit_loop(node, "while")
+      when :until, :until_post then emit_loop(node, "until")
+      when :case then emit_case(node, nil)
+      when :kwbegin then emit_begin_block(node)
+      when :block then emit_block_stmt(node)
+      when :send, :csend then emit_send_stmt(node)
+      when :return
+        line(node.children[0] ? "return #{ex(node.children[0])}" : "return")
+      when :yield
+        line(node.children.empty? ? "yield" : "yield(#{args_str(node.children)})")
+      when :super then line("super(#{args_str(node.children)})")
+      when :zsuper then line("super")
+      when :break then line("break")
+      when :next then line("next")
+      when :for then emit_for(node)
+      else
+        line(ex(node))
+      end
+    end
+
+    # ---- statements ----
+
+    def emit_lvasgn(node)
+      name, value = *node
+      if (ht = @inf.hash_new[node])
+        key_t = union_type_name(ht.key_types)
+        val_t = union_type_name(union(ht.values, ht.default))
+        default = value.children[2]
+        line("#{name} = Hash(#{key_t}, #{val_t}).new(#{ex(default)})")
+        return
+      end
+      if value && value.type == :case
+        emit_case(value, "#{name} = ")
+        return
+      end
+      if value && value.type == :if
+        cond, t, f = *value
+        if f && simple_value?(t) && simple_value?(f)
+          line("#{name} = #{ex(value)}")
+        else
+          emit_if_form(value, "#{name} = ")
+        end
+        return
+      end
+      line("#{name} = #{value ? ex(value) : "nil"}")
+    end
+
+    def emit_casgn(node)
+      base, name, value = *node
+      prefix = base ? const_str(base) + "::" : ""
+      line("#{prefix}#{name} = #{ex(value)}")
+    end
+
+    def emit_op_asgn(node)
+      lhs, op, value = *node
+      if lhs.type == :send && lhs.children[1] == :[]
+        recv, _m, key = *lhs
+        read_t = @inf.type(lhs)
+        value_t = @inf.type(value)
+        recv_s = ex(recv, 90)
+        # A read typed as a non-trivial union needs an explicit cast/ascription
+        # to keep Crystal's arithmetic happy.
+        if read_t.size > 1 && (read_t - [:nil]).size > 1 && value_t.size == 1 && value_t.first.is_a?(Symbol)
+          t = TYPE_NAMES[value_t.first]
+          line("#{recv_s}[#{ex(key)}] = #{recv_s}[#{ex(key)}].as(#{t}) #{op} #{ex(value)}")
+          return
+        end
+        if read_t.include?(:nil)
+          line("#{recv_s}[#{ex(key)}] = #{recv_s}[#{ex(key)}].not_nil! #{op} #{ex(value)}")
+          return
+        end
+        line("#{recv_s}[#{ex(key)}] #{op}= #{ex(value)}")
+        return
+      end
+      line("#{assign_target(lhs)} #{op}= #{ex(value)}")
+    end
+
+    def assign_target(node)
+      case node.type
+      when :lvasgn, :ivasgn, :gvasgn, :cvasgn then node.children[0].to_s
+      when :lvar, :ivar, :gvar, :cvar then node.children[0].to_s
+      when :send
+        recv, meth, *rest = *node
+        return "#{ex(recv, 90)}[#{args_str(rest)}]" if meth == :[]
+        "#{ex(recv, 90)}.#{meth}"
+      when :const
+        const_str(node)
+      else
+        ex(node)
+      end
+    end
+
+    def emit_def(node)
+      name, _args, body = *node
+      if name == :to_s
+        value = single_expression(body)
+        if value
+          line("def to_s(io : IO)")
+          indent { line("io << #{ex(value)}") }
+          line("end")
+          return
+        end
+      end
+      line(def_signature(node))
+      emit_def_body(body)
+      line("end")
+    end
+
+    def emit_defs(node)
+      _self, name, args, body = *node
+      params = def_params(node, args)
+      params = [params] unless params.is_a?(Array) || params.nil?
+      params = Array(params)
+      params.reject! { |p| p.nil? }
+      sig = params.empty? ? "def self.#{name}" : "def self.#{name}(#{params.join(", ")})"
+      line(sig)
+      emit_def_body(body)
+      line("end")
+    end
+
+    def emit_def_body(body)
+      emit_handled_body(body)
+    end
+
+    # A def/kwbegin body may be wrapped in :ensure (which wraps :rescue).
+    # Parser shapes:
+    #   (rescue main resbody* else?)            -- else slot may be nil
+    #   (ensure (rescue ...) ensure-body)
+    def emit_handled_body(node)
+      if node && node.type == :ensure
+        emit_rescue_part(node.children[0])
+        line("ensure")
+        indent { stmts(node.children[1]) }
+      elsif node && node.type == :rescue
+        emit_rescue_part(node)
+      else
+        indent { stmts(node) }
+      end
+    end
+
+    def emit_rescue_part(node)
+      return indent { stmts(nil) } unless node
+      parts = node.children.dup
+      last = parts.last
+      if last.nil?
+        parts.pop
+      elsif last.type != :resbody
+        raise UnsupportedError, "rescue/else is not supported (line #{line_of(last)})"
+      end
+      main = parts.shift
+      resbodies = parts.compact
+      indent { stmts(main) }
+      resbodies.each { |rb| emit_resbody(rb) }
+    end
+
+    def emit_resbody(node)
+      excs, var_node, body = *node
+      var = var_node ? var_node.children[0].to_s : nil
+      classes = excs ? excs.children.map { |c| ex(c) }.join(" | ") : nil
+      head = +"rescue"
+      head << " #{var}" if var
+      head << " : #{classes}" if classes && var
+      head << " #{classes}" if classes && !var
+      line(head)
+      indent { stmts(body) }
+    end
+
+    def emit_class(node)
+      name_node, super_node, body = *node
+      @class_stack << const_base_name(name_node)
+      line("class #{const_str(name_node)}#{super_node ? " < #{const_str(super_node)}" : ""}")
+      indent { stmts(body) }
+      @class_stack.pop
+      line("end")
+    end
+
+    def emit_module(node)
+      name_node, body = *node
+      @class_stack << const_base_name(name_node)
+      line("module #{const_str(name_node)}")
+      indent { stmts(body) }
+      @class_stack.pop
+      line("end")
+    end
+
+    def emit_if(node)
+      cond, t, f = *node
+      if f.nil? && simple_stmt?(t)
+        negated = negation?(cond)
+        # `stmt if x` with nilable x: x is non-nil inside the statement.
+        narrowed_before = @narrowed.size
+        if !negated && cond.type == :lvar && @inf.nilable?(cond)
+          @narrowed.push(cond.children[0].to_s)
+        end
+        body_s = inline_stmt(t)
+        cond_s = negated ? cond_expr(unwrap_negation(cond)) : cond_expr(cond)
+        kw = negated ? "unless" : "if"
+        line("#{body_s} #{kw} #{cond_s}")
+        @narrowed.pop(@narrowed.size - narrowed_before)
+        return
+      end
+      emit_if_form(node, nil)
+    end
+
+    def emit_if_form(node, prefix)
+      cond, t, f = *node
+      line("#{prefix}if #{cond_expr(cond)}")
+      indent { stmts(t) }
+      while f
+        if f.type == :if
+          c2, t2, f2 = *f
+          line("elsif #{cond_expr(c2)}")
+          indent { stmts(t2) }
+          f = f2
+        else
+          line("else")
+          indent { stmts(f) }
+          f = nil
+        end
+      end
+      line("end")
+    end
+
+    def emit_loop(node, kw)
+      cond, body = *node
+      line("#{kw} #{ex(cond)}")
+      indent { stmts(body) }
+      line("end")
+    end
+
+    def emit_case(node, prefix)
+      cond, *rest = *node
+      line("#{prefix}case #{ex(cond)}")
+      els = nil
+      rest.each do |w|
+        if w.type == :when
+          *conds, wbody = *w
+          line("when #{conds.map { |c| ex(c) }.join(", ")}")
+          indent { stmts(wbody) }
+        else
+          els = w
+        end
+      end
+      if els
+        line("else")
+        indent { stmts(els) }
+      end
+      line("end")
+    end
+
+    def emit_begin_block(node)
+      inner = node.children[0]
+      if inner && %i[rescue ensure].include?(inner.type)
+        line("begin")
+        emit_handled_body(inner)
+        line("end")
+      else
+        stmts(inner)
+      end
+    end
+
+    def emit_block_stmt(node)
+      call, args_node, body = *node
+      head = block_head(node)
+      params = block_params_str(args_node)
+      line("#{head} do#{params}")
+      indent { stmts(body) }
+      line("end")
+    end
+
+    def emit_for(node)
+      target, collection, body = *node
+      params = target.children[0] ? " |#{assign_target(target)}|" : ""
+      line("#{ex(collection, 90)}.each do#{params}")
+      indent { stmts(body) }
+      line("end")
+    end
+
+    def emit_send_stmt(node)
+      recv, meth, *args = *node
+      if recv.nil? && ATTR_MAP.key?(meth) && args.all? { |a| a.type == :sym }
+        line("#{ATTR_MAP[meth]} #{args.map { |a| a.children[0] }.join(", ")}")
+        return
+      end
+      if recv.nil? && meth == :puts && args.size == 1 && array_typed?(args[0])
+        # Ruby's puts prints an array element by element; Crystal prints the
+        # whole array. Rewrite as an explicit each loop.
+        line("#{ex(args[0], 90)}.each do |line|")
+        indent { line("puts(line)") }
+        line("end")
+        return
+      end
+      if meth == :[]=
+        recv, _m, key, value = *node
+        recv_s = nilsafe_recv_str(recv, :[]=)
+        line("#{recv_s}[#{ex(key)}] = #{ex(value)}")
+        return
+      end
+      line(ex(node))
+    end
+
+    def array_typed?(node)
+      @inf.type(node).any? { |t| t.is_a?(Inference::ArrayT) }
+    end
+
+    # ---- expressions ----
+
+    def ex(node, min_prec = 0)
+      s, prec = build(node)
+      prec < min_prec ? "(#{s})" : s
+    end
+
+    def build(node)
+      case node.type
+      when :int
+        [node.children[0].to_s, 100]
+      when :float
+        [node.children[0].to_s, 100]
+      when :str
+        [node.children[0].inspect, 100]
+      when :sym
+        [node.children[0].inspect, 100]
+      when :true, :false, :nil
+        [node.type.to_s, 100]
+      when :lvar, :ivar, :gvar, :cvar, :arg
+        [node.children[0].to_s, 100]
+      when :self
+        ["self", 100]
+      when :const
+        [const_str(node), 100]
+      when :begin
+        c = node.children
+        return ["(#{ex(c[0])})", 100] if c.size == 1
+        [c.map { |x| ex(x) }.join("; "), 1]
+      when :dstr
+        [emit_dstr(node), 100]
+      when :irange
+        ["#{ex(node.children[0], 11)}..#{ex(node.children[1], 10)}", 10]
+      when :erange
+        ["#{ex(node.children[0], 11)}...#{ex(node.children[1], 10)}", 10]
+      when :array
+        [emit_array(node), 100]
+      when :hash
+        [emit_hash(node), 100]
+      when :if
+        cond, t, f = *node
+        ["#{ex(cond, 11)} ? #{ex(t, 10)} : #{ex(f, 10)}", 10]
+      when :and
+        ["#{ex(node.children[0], 30)} && #{ex(node.children[1], 31)}", 30]
+      when :or
+        ["#{ex(node.children[0], 20)} || #{ex(node.children[1], 21)}", 20]
+      when :send
+        build_send(node)
+      when :csend
+        build_csend(node)
+      when :block
+        build_block_expr(node)
+      when :super
+        ["super(#{args_str(node.children)})", 90]
+      when :zsuper
+        ["super", 90]
+      when :yield
+        [node.children.empty? ? "yield" : "yield(#{args_str(node.children)})", 90]
+      when :defined?
+        [emit_defined(node), 90]
+      else
+        raise UnsupportedError, "cannot emit expression node :#{node.type} (line #{line_of(node)})"
+      end
+    end
+
+    def build_send(node)
+      recv, meth, *args = *node
+
+      return build_kernel_call(node, meth, args) if recv.nil?
+
+      if meth == :!
+        return ["!#{ex(recv, 80)}", 80]
+      end
+      if meth == :-@ || meth == :+@
+        return ["#{meth == :-@ ? "-" : "+"}#{ex(recv, 80)}", 80]
+      end
+
+      if BINARY.key?(meth) && args.size == 1
+        return build_operator(recv, meth, args[0])
+      end
+
+      if meth == :[]
+        recv_s = nilsafe_recv_str(recv, :[])
+        key_s = args_str(args)
+        read_s = @inf.hash_unknown_read[node] ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
+        return [read_s, 90]
+      end
+
+      if meth == :inspect && args.empty?
+        @need_helper = true
+        return ["_ruby_inspect(#{ex(recv)})", 100]
+      end
+
+      name = METHOD_RENAME.fetch(meth, meth).to_s
+      recv_s = nilsafe_recv_str(recv, meth)
+      arg_list = emit_call_args(meth, args)
+      if meth.to_s =~ /\A[a-zA-Z_]\w*=\z/ && args.size == 1
+        # attribute writer call: obj.width = 8
+        return ["#{recv_s}.#{name.sub(/=\z/, "")} = #{ex(args[0])}", 90]
+      end
+      ["#{recv_s}.#{name}#{args.empty? && arg_list.empty? ? "" : "(#{arg_list})"}", 90]
+    end
+
+    def build_kernel_call(node, meth, args)
+      case meth
+      when :raise
+        if args.size == 2 && args[0].type == :const
+          return ["raise(#{ex(args[0])}.new(#{ex(args[1])}))", 90]
+        end
+        return ["raise(#{args_str(args)})", 90]
+      when :Integer
+        return ["#{ex(args[0])}.to_i", 90] if args.size == 1
+      when :include, :extend
+        return ["#{meth} #{args_str(args)}", 90]
+      when :proc, :lambda
+        return ["#{meth}", 90]
+      end
+      ["#{meth}#{args.empty? ? "" : "(#{emit_call_args(meth, args)})"}", 90]
+    end
+
+    def build_operator(recv, meth, arg)
+      op = meth
+      if meth == :"/"
+        op = :"//" if int_typed?(recv, arg)
+      end
+      prec, right_assoc = BINARY[meth]
+      left_s = ex(recv, prec)
+      left_s = "#{left_s}.not_nil!" if nilable_operand?(recv, meth)
+      right_s = ex(arg, right_assoc ? prec : prec + 1)
+      ["#{left_s} #{op} #{right_s}", prec]
+    end
+
+    def build_csend(node)
+      recv, meth, *args = *node
+      name = METHOD_RENAME.fetch(meth, meth).to_s
+      call = "#{ex(recv, 90)}.#{name}#{args.empty? ? "" : "(#{args_str(args)})"}"
+      ["(#{ex(recv)}.nil? ? nil : #{call})", 10]
+    end
+
+    def build_block_expr(node)
+      call, args_node, body = *node
+      head = block_head(node)
+      params = block_params_str(args_node)
+      proc_literal = call.type == :send && call.children[0].nil? &&
+                     %i[lambda proc].include?(call.children[1])
+      # ->(x : T) { ... } declares parameters in the head; Proc(...).new
+      # and call blocks declare them as |params| inside the braces.
+      params = "" if proc_literal && call.children[1] == :lambda
+      inner_node = body && body.type == :begin ? body.children.last : body
+      if inner_node && inner_node.type != :begin && simple_value?(inner_node) && body.type == :begin && body.children.size == 1
+        inner = ex(inner_node)
+        ["#{head} {#{params} #{inner} }", 90]
+      elsif inner_node && body.type != :begin && simple_value?(body)
+        inner = ex(body)
+        ["#{head} {#{params} #{inner} }", 90]
+      else
+        inner_lines = capture_body { stmts(body) }
+        ["#{head} {#{params}\n#{inner_lines}\n#{INDENT * @indent}}", 90]
+      end
+    end
+
+    def capture_body
+      outer_lines = @lines
+      outer_indent = @indent
+      @lines = []
+      @indent = outer_indent + 1
+      yield
+      inner = @lines.join("\n")
+      @lines = outer_lines
+      @indent = outer_indent
+      inner
+    end
+
+    # ---- block heads (procs, lambdas, calls with blocks) ----
+
+    def block_head(node)
+      call, args_node, body = *node
+      if call.type == :send && call.children[0].nil?
+        meth = call.children[1]
+        if meth == :lambda
+          params = lambda_param_list(node, args_node)
+          return "->(#{params})"
+        end
+        if meth == :proc
+          pt = @inf.proc_info_map[node]
+          types = pt ? pt.params.map { |u| union_type_name(u) }.compact : []
+          ret = pt ? union_type_name(pt.ret) : nil
+          if !types.empty? && types.size == args_node.children.size && ret
+            return "Proc(#{types.join(", ")}, #{ret}).new"
+          end
+          raise UnsupportedError, "cannot infer proc parameter types (line #{line_of(node)})"
+        end
+      end
+      ex(call)
+    end
+
+    def lambda_param_list(node, args_node)
+      pt = @inf.proc_info_map[node]
+      types = pt ? pt.params : []
+      args_node.children.each_with_index.map do |a, i|
+        t = types[i] ? union_type_name(types[i]) : nil
+        t ? "#{a.children[0]} : #{t}" : a.children[0].to_s
+      end.join(", ")
+    end
+
+    def block_params_str(args_node)
+      names = args_node.children.map { |a| a.children[0].to_s }
+      names.empty? ? "" : " |#{names.join(", ")}|"
+    end
+
+    # ---- def signature ----
+
+    def def_signature(node)
+      name, args_node, = *node
+      params = def_params(node, args_node)
+      params.empty? ? "def #{name}" : "def #{name}(#{params.join(", ")})"
+    end
+
+    def def_params(def_node, args_node)
+      pos = []
+      named = []
+      kwrest = []
+
+      args_node.children.each_with_index do |a, index|
+        case a.type
+        when :arg
+          pos << init_typed_name(def_node, a, index)
+        when :optarg
+          pos << "#{a.children[0]} = #{ex(a.children[1])}"
+        when :restarg
+          pos << "*#{a.children[0]}"
+        when :kwarg
+          named << a.children[0].to_s
+        when :kwoptarg
+          named << "#{a.children[0]} = #{ex(a.children[1])}"
+        when :blockarg
+          pos << "&#{a.children[0]}"
+        end
+      end
+
+      if def_node
+        @inf.kwargs_params(def_node).each do |key, default|
+          kwrest << (default ? "#{key} = #{ex(default)}" : key.to_s)
+        end
+      end
+
+      params = pos + kwrest
+      unless named.empty?
+        params << "*"
+        params.concat(named)
+      end
+      params
+    end
+
+    # Annotate initialize parameters with their inferred type when the class
+    # is instantiated with consistent literal arguments.
+    def init_typed_name(def_node, arg_node, index)
+      name = arg_node.children[0].to_s
+      return name unless def_node.type == :def
+      return name unless def_node.children[0] == :initialize
+      return name if @class_stack.empty?
+
+      evidence = @inf.init_param_evidence(@class_stack.last, index)
+      return name if evidence.nil? || evidence.empty?
+
+      t = union_type_name(evidence)
+      t ? "#{name} : #{t}" : name
+    end
+
+    # ---- helpers ----
+
+    def emit_call_args(meth, args)
+      if !args.empty? && args.last.type == :hash && symbol_keyed_hash?(args.last) &&
+         @inf.kwargs_method?(meth)
+        pos = args[0...-1].map { |a| ex(a) }
+        kw = args.last.children.map do |pair|
+          "#{pair.children[0].children[0]}: #{ex(pair.children[1])}"
+        end
+        (pos + kw).join(", ")
+      else
+        args_str(args)
+      end
+    end
+
+    def symbol_keyed_hash?(hash_node)
+      hash_node.children.all? do |pair|
+        pair.type == :pair && pair.children[0].type == :sym
+      end
+    end
+
+    def args_str(args)
+      args.map { |a| arg_str(a) }.join(", ")
+    end
+
+    def arg_str(a)
+      if a.type == :block_pass
+        inner = a.children[0]
+        inner.type == :sym ? "&.#{inner.children[0]}" : "&#{ex(inner)}"
+      else
+        ex(a)
+      end
+    end
+
+    def nilsafe_recv_str(recv, meth)
+      s = ex(recv, 90)
+      if @inf.nilable?(recv) && !NIL_SAFE_METHODS.include?(meth) && !narrowed?(recv)
+        "#{s}.not_nil!"
+      else
+        s
+      end
+    end
+
+    def nilable_operand?(recv, meth)
+      @inf.nilable?(recv) && NILABLE_OPERATORS.include?(meth) && !narrowed?(recv)
+    end
+
+    def narrowed?(recv)
+      recv.type == :lvar && @narrowed.include?(recv.children[0].to_s)
+    end
+
+    def int_typed?(a, b)
+      @inf.type(a) == [:int] && @inf.type(b) == [:int]
+    end
+
+    def negation?(cond)
+      cond.type == :send && cond.children[1] == :! && cond.children.size == 2
+    end
+
+    def unwrap_negation(cond)
+      inner = cond.children[0]
+      inner.type == :begin && inner.children.size == 1 ? inner.children[0] : inner
+    end
+
+    # Renders a condition, fixing Ruby truthiness for nilable expressions.
+    def cond_expr(cond)
+      if negation?(cond)
+        inner = unwrap_negation(cond)
+        t = @inf.type(inner)
+        if t.include?(:nil) && !t.include?(:bool)
+          return t.include?(:bool) ? "#{ex(inner)} == true" : "#{ex(inner)}.nil?"
+        end
+        return ex(inner)
+      end
+      t = @inf.type(cond)
+      if t.include?(:nil) && !t.include?(:bool)
+        return "!#{ex(cond)}.nil?"
+      end
+      if t.include?(:nil) && t.include?(:bool)
+        return "#{ex(cond)} == true"
+      end
+      ex(cond)
+    end
+
+    def simple_stmt?(node)
+      %i[send csend lvasgn ivasgn return break next yield super zsuper].include?(node.type)
+    end
+
+    def simple_value?(node)
+      %i[int float str dstr sym true false nil lvar ivar const array hash send csend block begin].include?(node.type)
+    end
+
+    def single_expr_stmt?(body)
+      body && body.type != :begin && body.children.size <= 3 && simple_value?(body)
+    end
+
+    def single_expression(body)
+      return nil unless body
+      node = body.type == :begin && body.children.size == 1 ? body.children[0] : body
+      return nil unless %i[str dstr begin].include?(node.type) || (node.type == :send && node.children[1] == :+ && node.children[2].nil?)
+      node.type == :begin ? single_expression(node) : node
+    end
+
+    def inline_stmt(node)
+      case node.type
+      when :lvasgn then "#{node.children[0]} = #{ex(node.children[1])}"
+      when :ivasgn then "#{node.children[0]} = #{ex(node.children[1])}"
+      when :return
+        node.children[0] ? "return #{ex(node.children[0])}" : "return"
+      when :break then "break"
+      when :next then "next"
+      else
+        ex(node)
+      end
+    end
+
+    def emit_array(node)
+      if node.children.empty?
+        at = @inf.arr_typed[node]
+        t = at ? union_type_name(at.elem) : nil
+        raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
+        return "[] of #{t}"
+      end
+      "[#{node.children.map { |c| ex(c) }.join(", ")}]"
+    end
+
+    def emit_hash(node)
+      pairs = node.children.map do |pair|
+        k, v = *pair.children
+        "#{ex(k)} => #{ex(v)}"
+      end
+      "{#{pairs.join(", ")}}"
+    end
+
+    def emit_dstr(node)
+      parts = node.children.map do |c|
+        if c.type == :str
+          escape_dstr_part(c.children[0])
+        elsif c.type == :begin && c.children.size == 1
+          "\#{#{ex(c.children[0])}}"
+        else
+          "\#{#{ex(c)}}"
+        end
+      end
+      "\"#{parts.join}\""
+    end
+
+    def escape_dstr_part(s)
+      s.to_s.gsub(/[\\"]/) { |m| "\\#{m}" }
+    end
+
+    def emit_defined(node)
+      "\#{(defined?...)" # not really reachable for supported programs
+    end
+
+    def const_str(node)
+      case node.type
+      when :const
+        base, name = *node
+        renamed = CONST_RENAME.fetch(name.to_s, name.to_s)
+        base ? "#{const_prefix(base)}#{renamed}" : renamed
+      when :cbase
+        "::"
+      else
+        const_str(node.children[0]) + "::" + node.children[1].to_s
+      end
+    end
+
+    def const_prefix(base)
+      case base.type
+      when :cbase then "::"
+      when :const then "#{const_str(base)}::"
+      else "#{const_str(base)}::"
+      end
+    end
+
+    def const_base_name(node)
+      case node.type
+      when :const then node.children[1].to_s
+      when :cbase then ""
+      else const_base_name(node.children[0])
+      end
+    end
+
+    def union_type_name(union)
+      names = Array(union).map do |t|
+        if t.is_a?(Symbol)
+          TYPE_NAMES[t]
+        elsif t.is_a?(Inference::ArrayT)
+          "Array(#{union_type_name(t.elem)})"
+        elsif t.is_a?(Inference::HashT)
+          "Hash(#{union_type_name(t.key_types)}, #{union_type_name(union(t.values, t.default))})"
+        elsif t.is_a?(Inference::ProcT)
+          nil
+        else
+          nil
+        end
+      end.compact.uniq
+      names.empty? ? nil : names.join(" | ")
+    end
+
+    def union(a, b)
+      Array(a) | Array(b)
+    end
+
+    def line_of(node)
+      node.loc && node.loc.line ? node.loc.line : "?"
+    end
+  end
+end

@@ -25,11 +25,39 @@ an empty tree.
 
 ## Usage
 
-Early versions convert a single file:
+Convert a single file:
 
     crystalize file.rb file.cr
 
 Whole-project conversion (require graph, multiple files) comes later.
+
+## Status
+
+The per-file converter works end to end. Every example in `examples/`
+converts and, when run with `crystal run`, prints exactly the same
+stdout as the Ruby original (`bundle exec rake ladder`):
+
+- 01-15: all convert, run and match stdout.
+- 16 (dynamic Ruby): refused with line-numbered diagnostics.
+
+Implemented so far:
+
+- AST pipeline (parser gem -> analysis -> emitter), no regex rewriting.
+- Basic type inference: literal/local-variable tracking, call-site
+  evidence for `initialize` params and proc params, hash/array
+  element typing, `nil`/union detection.
+- Type-driven rewrites: integer `/` -> `//`, `[] of T` for empty
+  arrays, `Hash(K, V).new` for default hashes, `.not_nil!` for nilable
+  uses, `.as(T)` for union arithmetic, `[]?` for missing hash keys.
+- API/semantic mappings: `starts_with?`/`includes?`, `to_i` for
+  `Integer()`, `getter`/`setter`/`property` for `attr_*`,
+  `rescue e : T` syntax, `StandardError`/`RuntimeError` -> `Exception`,
+  `to_s` -> `to_s(io : IO)`, safe navigation -> explicit ternary,
+  kwargs -> named parameters, `**opts` -> parameters with defaults,
+  Ruby-compatible `#inspect` output via a small compat helper.
+- Unsupported-construct analyzer (monkey patching, `method_missing`,
+  `send`, `define_method`, `eval`, ...): refuses instead of emitting
+  broken Crystal.
 
 ## Pipeline
 
@@ -55,6 +83,14 @@ Whole-project conversion (require graph, multiple files) comes later.
 Each example is a test: run it in Ruby, convert it, run the result in
 Crystal, require identical stdout. Work up the ladder iteratively,
 closing the problems each level exposes before moving on.
+
+## Development
+
+    bundle install
+    bundle exec rake test    # unit tests (minitest)
+    bundle exec rake ladder  # convert + verify every example
+
+`bin/test-ladder` is the ladder runner; `out/` holds generated files.
 
 ## License
 
