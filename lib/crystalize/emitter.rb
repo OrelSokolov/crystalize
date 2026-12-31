@@ -33,6 +33,7 @@ module Crystalize
       key?: "has_key?",
       value?: "has_value?",
       member?: "includes?",
+      respond_to?: "responds_to?",
       chop: "rchop",
       take: "first",
       swapcase: "swapcase" # handled specially in build_send

@@ -182,6 +182,11 @@ class EmitterTest < Minitest::Test
     assert_includes out, "def _ruby_round(x)"
   end
 
+  def test_respond_to_renamed
+    out = convert("x.respond_to?(:foo)")
+    assert_includes out, "x.responds_to?(:foo)"
+  end
+
   def test_integer_floor_untouched
     out = convert("puts 10.floor")
     assert_includes out, "10.floor"
