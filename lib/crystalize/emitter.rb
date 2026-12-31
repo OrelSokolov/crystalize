@@ -13,11 +13,12 @@ module Crystalize
       :"<<" => [55, false],
       :+ => [50, false], :- => [50, false],
       :* => [60, false], :"/" => [60, false], :% => [60, false],
-      :"**" => [70, true]
+      :"**" => [70, true],
+      :"=~" => [40, false]
     }.freeze
 
     NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash].freeze
-    NILABLE_OPERATORS = %i[+ - * / % ** << >>].freeze
+    NILABLE_OPERATORS = %i[+ - * / % ** << >> < > <= >=].freeze
     CONST_RENAME = {
       "StandardError" => "Exception",
       "RuntimeError" => "Exception",
@@ -32,10 +33,13 @@ module Crystalize
       key?: "has_key?",
       value?: "has_value?",
       member?: "includes?",
+      chop: "rchop",
       take: "first",
       swapcase: "swapcase" # handled specially in build_send
     }.freeze
     CHAR_PAD_METHODS = %i[center ljust rjust].freeze
+    BANG_METHODS = %i[tr! sub! gsub! upcase! downcase! capitalize! strip!
+                      chomp! squeeze! reverse! delete! swapcase! chop!].freeze
     ATTR_MAP = { attr_reader: "getter", attr_writer: "setter", attr_accessor: "property" }.freeze
 
     TYPE_NAMES = {
@@ -69,6 +73,7 @@ module Crystalize
       @need_helper = false
       @class_stack = []
       @narrowed = []
+      @visibility = nil
     end
 
     def emit(ast)
@@ -116,6 +121,7 @@ module Crystalize
 
       case node.type
       when :lvasgn then emit_lvasgn(node)
+      when :masgn then emit_masgn(node)
       when :ivasgn then line("#{node.children[0]} = #{ex(node.children[1])}")
       when :casgn  then emit_casgn(node)
       when :op_asgn then emit_op_asgn(node)
@@ -173,6 +179,33 @@ module Crystalize
       line("#{name} = #{value ? ex(value) : "nil"}")
     end
 
+    # Multiple assignment: a, b = b, a. Crystal has no parallel
+    # assignment; overlapping RHS references go through temporaries.
+    def emit_masgn(node)
+      lhs_node, rhs = *node
+      targets = lhs_node.children.map { |t| t.children[0].to_s }
+      values = rhs.type == :array ? rhs.children : [rhs]
+      if values.size != targets.size
+        raise UnsupportedError, "splat/destructuring multiple assignment is not supported (line #{line_of(node)})"
+      end
+      overlap = values.any? { |v| references_names?(v, targets) }
+      if overlap
+        temps = targets.each_index.map { |i| "__masgn_#{i}" }
+        temps.zip(values).each { |tmp, v| line("#{tmp} = #{ex(v)}") }
+        targets.zip(temps).each { |t, tmp| line("#{t} = #{tmp}") }
+      else
+        targets.zip(values).each { |t, v| line("#{t} = #{ex(v)}") }
+      end
+    end
+
+    def references_names?(node, names)
+      return false unless node.is_a?(Parser::AST::Node)
+      if %i[lvar ivar gvar cvar].include?(node.type) && names.include?(node.children[0].to_s)
+        return true
+      end
+      node.children.any? { |c| references_names?(c, names) }
+    end
+
     def emit_casgn(node)
       base, name, value = *node
       prefix = base ? const_str(base) + "::" : ""
@@ -223,15 +256,25 @@ module Crystalize
       if name == :to_s
         value = single_expression(body)
         if value
-          line("def to_s(io : IO)")
+          line("#{visibility_prefix}def to_s(io : IO)")
           indent { line("io << #{ex(value)}") }
           line("end")
           return
         end
       end
-      line(def_signature(node))
+      if @inf.module_function?(name)
+        line("#{visibility_prefix}def self.#{name}(#{def_params(node, node.children[1]).join(", ")})")
+        emit_def_body(body)
+        line("end")
+        return
+      end
+      line("#{visibility_prefix}#{def_signature(node)}")
       emit_def_body(body)
       line("end")
+    end
+
+    def visibility_prefix
+      @visibility ? "#{@visibility} " : ""
     end
 
     def emit_defs(node)
@@ -296,23 +339,30 @@ module Crystalize
     def emit_class(node)
       name_node, super_node, body = *node
       @class_stack << const_base_name(name_node)
+      outer_visibility = @visibility
+      @visibility = nil
       line("class #{const_str(name_node)}#{super_node ? " < #{const_str(super_node)}" : ""}")
       indent { stmts(body) }
       @class_stack.pop
+      @visibility = outer_visibility
       line("end")
     end
 
     def emit_module(node)
       name_node, body = *node
       @class_stack << const_base_name(name_node)
+      outer_visibility = @visibility
+      @visibility = nil
       line("module #{const_str(name_node)}")
       indent { stmts(body) }
       @class_stack.pop
+      @visibility = outer_visibility
       line("end")
     end
 
     def emit_if(node)
       cond, t, f = *node
+      hoist_condition_assignment(cond)
       if f.nil? && simple_stmt?(t)
         negated = negation?(cond)
         # `stmt if x` with nilable x: x is non-nil inside the statement.
@@ -332,6 +382,7 @@ module Crystalize
 
     def emit_if_form(node, prefix)
       cond, t, f = *node
+      hoist_condition_assignment(cond)
       line("#{prefix}if #{cond_expr(cond)}")
       indent { stmts(t) }
       while f
@@ -358,6 +409,7 @@ module Crystalize
 
     def emit_case(node, prefix)
       cond, *rest = *node
+      rest = rest.compact
       if cond.nil?
         # Ruby's subjectless case: when-conditions with no comparand.
         # Crystal has no such form -- emit an if/elsif chain.
@@ -410,10 +462,33 @@ module Crystalize
     def emit_block_stmt(node)
       call, args_node, body = *node
       head = block_head(node)
-      params = block_params_str(args_node)
-      line("#{head} do#{params}")
-      indent { stmts(body) }
+      destructure = destructured_block_params(args_node, call)
+      if destructure
+        line("#{head} do |__pair|")
+        indent do
+          destructure.each_with_index { |n, i| line("#{n} = __pair[#{i}]") }
+          stmts(body)
+        end
+      else
+        params = block_params_str(args_node)
+        line("#{head} do#{params}")
+        indent { stmts(body) }
+      end
       line("end")
+    end
+
+    # Ruby destructures array elements into multiple block parameters
+    # (arr.each do |a, b|); Crystal's each yields one element.
+    def destructured_block_params(args_node, call)
+      return nil unless args_node.children.size >= 2
+      return nil unless args_node.children.all? { |a| a.type == :arg }
+      return nil unless call.type == :send
+      meth = call.children[1]
+      return nil if %i[each_with_index each_with_object].include?(meth)
+      recv = call.children[0]
+      rt = recv ? @inf.type(recv) : []
+      return nil if rt.any? { |t| t.is_a?(Inference::HashT) }
+      args_node.children.map { |a| a.children[0].to_s }
     end
 
     def emit_for(node)
@@ -430,6 +505,16 @@ module Crystalize
         line("#{ATTR_MAP[meth]} #{args.map { |a| a.children[0] }.join(", ")}")
         return
       end
+      if recv.nil? && meth == :module_function
+        # module_function :m -> the def is emitted as `def self.m`
+        return
+      end
+      if recv.nil? && %i[private protected public module_function].include?(meth) && args.empty?
+        # Bare visibility declarations: Crystal needs `private def`, so
+        # remember the mode and attach it to the following defs.
+        @visibility = (meth == :public ? nil : meth.to_s)
+        return
+      end
       if recv.nil? && meth == :puts && args.size == 1 && array_typed?(args[0])
         # Ruby's puts prints an array element by element; Crystal prints the
         # whole array. Rewrite as an explicit each loop.
@@ -441,7 +526,17 @@ module Crystalize
       if meth == :[]=
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
-        line("#{recv_s}[#{ex(key)}] = #{ex(value)}")
+        # String index assignment: Crystal strings are immutable.
+        if string_index_write?(recv, key)
+          line("#{recv_s} = #{recv_s}[0, #{ex(key)}] + #{ex(value)} + #{recv_s}[(#{ex(key)} + 1)..-1]")
+          return
+        end
+        value_s = ex(value)
+        if value && @inf.nilable?(value) && !hash_typed_recv?(recv)
+          # Assigning a nilable value to a typed Crystal array needs not_nil!.
+          value_s = "#{value_s}.not_nil!"
+        end
+        line("#{recv_s}[#{ex(key)}] = #{value_s}")
         return
       end
       line(ex(node))
@@ -449,6 +544,21 @@ module Crystalize
 
     def array_typed?(node)
       @inf.type(node).any? { |t| t.is_a?(Inference::ArrayT) }
+    end
+
+    def hash_typed_recv?(recv)
+      @inf.type(recv).any? { |t| t.is_a?(Inference::HashT) }
+    end
+
+    # (send X :[] int...) where X reads as a String: in Crystal the read
+    # yields a Char.
+    def string_index_read?(recv)
+      recv && recv.type == :send && recv.children[1] == :[] &&
+        recv.children[0] && @inf.type(recv.children[0]).include?(:string)
+    end
+
+    def string_index_write?(recv, key)
+      recv && @inf.type(recv).include?(:string) && key && key.type == :int
     end
 
     # ---- expressions ----
@@ -488,6 +598,15 @@ module Crystalize
         ["#{ex(node.children[0], 11)}...#{ex(node.children[1], 10)}", 10]
       when :regexp
         [emit_regexp(node), 100]
+      when :nth_ref
+        ["$#{node.children[0]}", 100]
+      when :back_ref
+        case node.children[0].to_s
+        when "$`" then ["$~.pre_match", 100]
+        when "$'" then ["$~.post_match", 100]
+        when "$&" then ["$~[0]", 100]
+        else ["$~", 100]
+        end
       when :array
         [emit_array(node), 100]
       when :hash
@@ -530,6 +649,42 @@ module Crystalize
         return ["#{meth == :-@ ? "-" : "+"}#{ex(recv, 80)}", 80]
       end
 
+      # Ruby's s[i] is a 1-char String; Crystal's is a Char. Comparisons
+      # with single-character string literals become Char comparisons.
+      if %i[== !=].include?(meth) && args.size == 1 && args[0].type == :str &&
+         args[0].children[0].length == 1 && string_index_read?(recv)
+        op = meth == :== ? "==" : "!="
+        return ["#{ex(recv, 40)} #{op} #{char_literal(args[0].children[0])}", 40]
+      end
+
+      # Index assignment in expression position (e.g. modifier-if bodies).
+      if meth == :[]=
+        recv, _m, key, value = *node
+        recv_s = nilsafe_recv_str(recv, :[]=)
+        if string_index_write?(recv, key)
+          return ["#{recv_s} = #{recv_s}[0, #{ex(key)}] + #{ex(value)} + #{recv_s}[(#{ex(key)} + 1)..-1]", 5]
+        end
+        value_s = ex(value)
+        if value && @inf.nilable?(value) && !hash_typed_recv?(recv)
+          value_s = "#{value_s}.not_nil!"
+        end
+        return ["#{recv_s}[#{ex(key)}] = #{value_s}", 5]
+      end
+
+      # String#<< appends in place in Ruby; Crystal strings are immutable.
+      if meth == :<< && args.size == 1 && @inf.type(recv).include?(:string)
+        recv_s = ex(recv, 40)
+        return ["#{recv_s} = #{recv_s} + #{ex(args[0], 41)}", 5]
+      end
+
+      # Bang (mutating) methods do not exist in Crystal: reassignment.
+      if recv && BANG_METHODS.include?(meth)
+        recv_s = ex(recv, 90)
+        plain = meth.to_s.sub(/!\z/, "").to_sym
+        name = METHOD_RENAME.fetch(plain, plain).to_s
+        return ["#{recv_s} = #{recv_s}.#{name}#{args.empty? ? "" : "(#{args_str(args)})"}", 5]
+      end
+
       if BINARY.key?(meth) && args.size == 1
         return build_operator(recv, meth, args[0])
       end
@@ -550,6 +705,14 @@ module Crystalize
       recv_s = nilsafe_recv_str(recv, meth)
       arg_list = emit_call_args(meth, args)
 
+      # Ruby's s[i] is a 1-char String; Crystal's is a Char. Comparisons
+      # with single-character string literals become Char comparisons.
+      if %i[== !=].include?(meth) && args.size == 1 && args[0].type == :str &&
+         args[0].children[0].length == 1 && string_index_read?(recv)
+        op = meth == :== ? "==" : "!="
+        return ["#{recv_s} #{op} #{char_literal(args[0].children[0])}", 40]
+      end
+
       # RSpec assertion: expect(x).to eq(y) -> x.should eq(y)
       if %i[to not_to to_not].include?(meth) && recv && recv.type == :send &&
          recv.children[0].nil? && recv.children[1] == :expect
@@ -559,6 +722,24 @@ module Crystalize
         # Parenthesize the subject: `1 + 1.should eq(2)` would bind .should
         # to the last operand only.
         return ["#{ex(x, 90)}.should#{negated ? "_not" : ""} #{matcher}", 20]
+      end
+
+      # Ruby's unpack("U*") on a string is the codepoint array.
+      if meth == :unpack && args.size == 1 && args[0].type == :str &&
+         %w[U* C*].include?(args[0].children[0])
+        return [args[0].children[0] == "U*" ? "#{recv_s}.codepoints" : "#{recv_s}.bytes", 90]
+      end
+
+      # String#encode(Encoding::UTF_8): Crystal strings are always UTF-8.
+      if meth == :encode && args.size == 1 && args[0].type == :const &&
+         args[0].children[1] == :UTF_8
+        return [recv_s, 90]
+      end
+
+      # Object#freeze is a no-op in Crystal: drop it. Same for the Ruby
+      # implicit-conversion protocol #to_str (strings pass through).
+      if (meth == :freeze || meth == :to_str) && args.empty?
+        return [recv_s, 90]
       end
 
       # String#swapcase does not exist in Crystal (and tr ranges do not
@@ -652,14 +833,23 @@ module Crystalize
       inner_node = body && body.type == :begin ? body.children.last : body
       if inner_node && inner_node.type != :begin && simple_value?(inner_node) && body.type == :begin && body.children.size == 1
         inner = ex(inner_node)
-        ["#{head} {#{params} #{inner} }", 90]
+        result = "#{head} {#{params} #{inner} }"
       elsif inner_node && body.type != :begin && simple_value?(body)
         inner = ex(body)
-        ["#{head} {#{params} #{inner} }", 90]
+        result = "#{head} {#{params} #{inner} }"
       else
         inner_lines = capture_body { stmts(body) }
-        ["#{head} {#{params}\n#{inner_lines}\n#{INDENT * @indent}}", 90]
+        result = "#{head} {#{params}\n#{inner_lines}\n#{INDENT * @indent}}"
       end
+      # Ruby's n.times.map { } is an eager Array; Crystal's is lazy.
+      result += ".to_a" if times_map_call?(call)
+      [result, 90]
+    end
+
+    def times_map_call?(call)
+      call.type == :send && call.children[1] == :map && call.children[0] &&
+        call.children[0].type == :send && call.children[0].children[1] == :times &&
+        call.children[0].children[0] && %i[int send begin].include?(call.children[0].children[0].type)
     end
 
     def capture_body
@@ -836,6 +1026,15 @@ module Crystalize
 
     # Renders a condition, fixing Ruby truthiness for nilable expressions.
     def cond_expr(cond)
+      if cond.type == :lvasgn
+        # Assignment in a condition (`if i = arr.index(x)`): the caller
+        # hoists the assignment; the condition tests the variable.
+        name = cond.children[0]
+        t = @inf.type(cond)
+        return "!#{name}.nil?" if t.include?(:nil) && !t.include?(:bool)
+        return "#{name} == true" if t.include?(:nil) && t.include?(:bool)
+        return name.to_s
+      end
       if negation?(cond)
         inner = unwrap_negation(cond)
         t = @inf.type(inner)
@@ -852,6 +1051,12 @@ module Crystalize
         return "#{ex(cond)} == true"
       end
       ex(cond)
+    end
+
+    def hoist_condition_assignment(cond)
+      return unless cond && cond.type == :lvasgn
+      name, value = *cond
+      line("#{name} = #{value ? ex(value) : "nil"}")
     end
 
     def simple_stmt?(node)
@@ -889,7 +1094,7 @@ module Crystalize
     def emit_array(node)
       if node.children.empty?
         at = @inf.arr_typed[node]
-        t = at ? union_type_name(at.elem) : nil
+        t = at ? union_type_name(at.elem - [:unknown]) : nil
         raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
         return "[] of #{t}"
       end
@@ -897,6 +1102,16 @@ module Crystalize
     end
 
     def emit_hash(node)
+      if node.children.empty?
+        if (ht = @inf.hash_empty[node])
+          keys = ht.key_types - [:unknown]
+          key_t = union_type_name(keys.empty? ? [:symbol] : keys)
+          vals = union(ht.values, [:nil]) - [:unknown]
+          val_t = union_type_name(vals) || "Nil"
+          return "{} of #{key_t} => #{val_t}"
+        end
+        raise UnsupportedError, "cannot infer the types of an empty hash literal (line #{line_of(node)})"
+      end
       pairs = node.children.map do |pair|
         k, v = *pair.children
         "#{ex(k)} => #{ex(v)}"
@@ -922,9 +1137,21 @@ module Crystalize
     end
 
     def emit_regexp(node)
-      pattern = node.children[0].children[0].to_s
-      flags = node.children[1] ? node.children[1].children.map(&:to_s).join : ""
-      "/#{pattern}/#{flags}"
+      # Regexp children: str parts, (begin) interpolation parts, and a
+      # trailing (regopt) with flags. The Ruby-only "o" flag is dropped.
+      parts = node.children[0...-1].map do |c|
+        if c.type == :str
+          c.children[0]
+        elsif c.type == :begin && c.children.size == 1
+          "\#{#{ex(c.children[0])}}"
+        else
+          "\#{#{ex(c)}}"
+        end
+      end
+      regopt = node.children.last
+      flags = regopt && regopt.type == :regopt ? regopt.children.map(&:to_s).join : ""
+      flags = flags.delete("o")
+      "/#{parts.join}/#{flags}"
     end
 
     def char_literal(ch)

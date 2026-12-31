@@ -225,4 +225,77 @@ class EmitterTest < Minitest::Test
     end
     assert_match(/RSpec let/, err.message)
   end
+
+  def test_masgn_swap_uses_temps
+    out = convert("a, b = b, a")
+    assert_includes out, "__masgn_0 = b"
+    assert_includes out, "a = __masgn_0"
+  end
+
+  def test_masgn_literals_direct
+    out = convert("a, b = 1, 2")
+    assert_includes out, "a = 1"
+    assert_includes out, "b = 2"
+    refute_includes out, "__masgn"
+  end
+
+  def test_bang_method_becomes_reassignment
+    out = convert("s.tr!(\"a\", \"b\")")
+    assert_includes out, "s = s.tr(\"a\", \"b\")"
+  end
+
+  def test_chop_renamed_to_rchop
+    out = convert("s.chop!")
+    assert_includes out, "s = s.rchop"
+  end
+
+  def test_module_function_becomes_def_self
+    out = convert("module M\n  def foo\n    1\n  end\n  module_function :foo\nend")
+    assert_includes out, "def self.foo"
+  end
+
+  def test_private_attaches_to_following_def
+    out = convert("class A\n  private\n\n  def b\n    1\n  end\nend")
+    assert_includes out, "private def b"
+  end
+
+  def test_backref_prematch
+    out = convert("x = $\`")
+    assert_includes out, "x = $~.pre_match"
+  end
+
+  def test_nth_ref
+    out = convert("x = $1")
+    assert_includes out, "x = $1"
+  end
+
+  def test_string_index_write_rebuilds
+    out = convert("word = \"stemming\"\nword[0] = \"Y\"")
+    assert_includes out, %(word = word[0, 0] + "Y" + word[(0 + 1)..-1])
+  end
+
+  def test_string_index_compare_becomes_char
+    out = convert("word = \"stemming\"\nword[0] == \"y\"")
+    assert_includes out, "word[0] == 'y'"
+  end
+
+  def test_string_append_becomes_reassignment
+    out = convert("word = \"stem\"\nword << \"e\"")
+    assert_includes out, %(word = word + "e")
+  end
+
+  def test_unpack_u_becomes_codepoints
+    out = convert("s.unpack(\"U*\")")
+    assert_includes out, "s.codepoints"
+  end
+
+  def test_freeze_is_dropped
+    out = convert("x = [1].freeze")
+    assert_includes out, "x = [1]"
+  end
+
+  def test_empty_hash_default_typed
+    out = convert("def f(o = {})\n  o[:k] ? 1 : 2\nend")
+    assert_includes out, "o = {} of Symbol =>"
+  end
 end

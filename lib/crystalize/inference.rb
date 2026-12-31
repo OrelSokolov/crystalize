@@ -18,7 +18,7 @@ module Crystalize
     class HashT < Struct.new(:keys, :values, :key_types, :default, :literal); end
     class ProcT < Struct.new(:params, :ret); end
 
-    attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map
+    attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map, :hash_empty
 
     def initialize(ast)
       @t = {}
@@ -32,15 +32,42 @@ module Crystalize
       @kwargs_methods = {}  # method name => true
       @proc_calls = Hash.new { |h, k| h[k] = [] } # var name => [ [union|nil, ...] ]
       @call_evidence = Hash.new { |h, k| h[k] = [] } # method name => [ [union|nil, ...] ]
+      @module_functions = [] # method names given to module_function
+      @def_ret_cache = {}    # def node => return union (survives passes)
       @pending_proc_name = nil
       @hash_new = {}
       @arr_typed = {}
+      @hash_empty = {}
       @hash_unknown_read = {}
       @proc_info_map = {}
       @current_def = nil
       @returns = []
       pre_scan(ast)
-      walk(ast)
+      # Multiple passes: argument types discovered in one pass refine the
+      # parameter types of the next, so types propagate through call chains
+      # (driver -> similarity -> word_letter_pairs -> hash keys).
+      3.times do
+        @t = {}
+        @scopes = [{}]
+        @ivars = {}
+        @class_stack = []
+        @class_super = {}
+        @kwargs_defs = {}
+        @kwargs_methods = {}
+        @hash_new = {}
+        @arr_typed = {}
+        @hash_empty = {}
+        @hash_unknown_read = {}
+        @proc_info_map = {}
+        @current_def = nil
+        @returns = []
+        walk(ast)
+        # keep the def return types for the next pass (defs may be
+        # walked after their call sites in source order)
+        @defs.each do |mname, dnode|
+          @def_ret_cache[dnode] = @t[dnode] if @t[dnode]
+        end
+      end
     end
 
     def type(node)
@@ -59,6 +86,10 @@ module Crystalize
 
     def kwargs_method?(method_name)
       @kwargs_methods.key?(method_name.to_s)
+    end
+
+    def module_function?(method_name)
+      @module_functions.include?(method_name.to_s)
     end
 
     # Dissolved **opts parameters: [key, default-node-or-nil] pairs.
@@ -85,11 +116,20 @@ module Crystalize
     def pre_scan(node)
       return unless node.is_a?(Parser::AST::Node)
 
-      if node.type == :send
+      if node.type == :def
+        @defs[node.children[0].to_s] ||= node
+      elsif node.type == :defs
+        @defs[node.children[1].to_s] ||= node
+      elsif node.type == :send
         recv, meth, *args = node.children
         if meth == :call && recv && recv.type == :lvar
           unions = args.map { |a| literal_type(a) }
           @proc_calls[recv.children[0].to_s] << unions
+        elsif meth == :module_function
+          # module_function :m -> def self.m in Crystal
+          args.each do |a|
+            @module_functions << a.children[0].to_s if a.type == :sym
+          end
         elsif meth != :new && !args.empty?
           # call-site evidence for user-defined method parameters
           @call_evidence[meth.to_s] << args.map { |a| literal_type(a) }
@@ -115,7 +155,7 @@ module Crystalize
         @class_stack.pop
         @t[node] = [:unknown]
       when :module
-        name_node, _body2, body = node.children
+        name_node, body = node.children
         @class_stack << const_name(name_node)
         push_scope
         walk(body)
@@ -148,6 +188,14 @@ module Crystalize
         @t[node] = assigned
       when :lvar
         @t[node] = scope_get(node.children[0].to_s)
+      when :masgn
+        lhs, rhs = *node
+        walk(rhs)
+        values = rhs.type == :array ? rhs.children : [rhs]
+        lhs.children.zip(values).each do |target, value|
+          scope_set(target.children[0].to_s, value ? type(value) : [:unknown])
+        end
+        @t[node] = values.empty? ? [:unknown] : union_all(values.map { |v| v ? type(v) : [:unknown] })
       when :ivasgn
         name = node.children[0].to_s
         walk(node.children[1])
@@ -166,6 +214,15 @@ module Crystalize
         @t[node] = send_type(node, recv, meth, rest)
         record_kwargs_keys(meth.to_s, rest) if kwargs_method?(meth) && !rest.empty? &&
                                                rest.last.type == :hash && recv.nil?
+        # Walk-time call evidence: typed arguments refine the callee's
+        # parameters in the next inference pass.
+        if @defs.key?(meth.to_s) && rest.any?
+          arg_types = rest.map do |a|
+            t = type(a)
+            t.include?(:unknown) ? nil : t
+          end
+          @call_evidence[meth.to_s] << arg_types
+        end
       when :csend
         recv, _meth, *rest = node.children
         walk(recv) if recv
@@ -242,8 +299,14 @@ module Crystalize
         end
         @t[node] = type(value)
       when :or_asgn, :and_asgn
-        node.children.each { |c| walk(c) }
-        @t[node] = type(node.children[1])
+        lhs, value = node.children
+        walk(lhs)
+        walk(value)
+        if lhs.type == :send && lhs.children[1] == :[]
+          ht = type(lhs.children[0]).find { |x| x.is_a?(HashT) }
+          record_write(ht, lhs.children[2], type(value)) if ht
+        end
+        @t[node] = type(value)
       when :dstr, :dsym
         node.children.each { |c| walk(c) }
         @t[node] = [:string]
@@ -258,10 +321,18 @@ module Crystalize
         end
       when :hash
         node.children.each { |c| walk(c) }
-        keys = node.children.map { |p| literal_key(p.children[0]) }.compact
-        key_types = union_all(node.children.map { |p| base_key_type(p.children[0]) })
-        values = union_all(node.children.map { |p| type(p.children[1]) })
-        @t[node] = [HashT.new(keys, values, key_types, nil, true)]
+        if node.children.empty?
+          # Empty hash literal (usually an options bag): type it from the
+          # keys that get read/written later.
+          ht = HashT.new([], [], [], nil, true)
+          @hash_empty[node] = ht
+          @t[node] = [ht]
+        else
+          keys = node.children.map { |p| literal_key(p.children[0]) }.compact
+          key_types = union_all(node.children.map { |p| base_key_type(p.children[0]) })
+          values = union_all(node.children.map { |p| type(p.children[1]) })
+          @t[node] = [HashT.new(keys, values, key_types, nil, true)]
+        end
       when :pair
         node.children.each { |c| walk(c) }
         @t[node] = [:unknown]
@@ -277,6 +348,8 @@ module Crystalize
         @t[node] = [:bool]
       when :nil
         @t[node] = [:nil]
+      when :nth_ref, :back_ref
+        @t[node] = [:string]
       when :self, :cbase, :const, :arg, :optarg, :restarg, :kwarg, :kwoptarg,
            :kwrestarg, :blockarg, :args, :defined?, :sclass, :regexp, :xstr
         node.children.each { |c| walk(c) }
@@ -316,10 +389,10 @@ module Crystalize
           if a.type == :arg && mname
             t = param_evidence(mname, index)
           end
-          scope_set(a.children[0].to_s, t)
+          scope_set(a.children[0].to_s, t, local_only: true)
         when :optarg, :kwoptarg
           walk(a.children[1])
-          scope_set(a.children[0].to_s, type(a.children[1]))
+          scope_set(a.children[0].to_s, type(a.children[1]), local_only: true)
         end
       end
     end
@@ -346,22 +419,22 @@ module Crystalize
       push_scope
       special = special_block_params(call, args_node, rt, recv)
       if special
-        special.each { |name, t| scope_set(name, t) }
+        special.each { |name, t| scope_set(name, t, local_only: true) }
       else
         args_node.children.each_with_index do |a, i|
           name = a.children[0].to_s
           if param_unions && !param_unions[i].empty?
-            scope_set(name, param_unions[i])
+            scope_set(name, param_unions[i], local_only: true)
           elsif ht
-            scope_set(name, i.zero? ? hash_key_type(ht) : ht.values)
+            scope_set(name, i.zero? ? hash_key_type(ht) : ht.values, local_only: true)
           elsif at
-            scope_set(name, at.elem)
+            scope_set(name, at.elem, local_only: true)
           elsif recv && range_node?(recv)
-            scope_set(name, range_elem_type(recv))
+            scope_set(name, range_elem_type(recv), local_only: true)
           elsif recv && %i[int float].include?(recv.type)
-            scope_set(name, [recv.type])
+            scope_set(name, [recv.type], local_only: true)
           else
-            scope_set(name, [:unknown])
+            scope_set(name, [:unknown], local_only: true)
           end
         end
       end
@@ -374,6 +447,21 @@ module Crystalize
         @t[node] = [pt]
       else
         @t[node] = body ? type(body) : [:nil]
+        # Retro-type collection-transforming calls: the block body is now
+        # walked, so map/select can get their result type.
+        if call.type == :send && call.children[0] && !call.children[0].nil?
+          meth = call.children[1]
+          recv_t = type(call.children[0])
+          at = recv_t.find { |x| x.is_a?(ArrayT) }
+          if %i[map collect].include?(meth)
+            # map always yields an Array of the block's results
+            @t[call] = [ArrayT.new(type(node))]
+            @t[node] = @t[call]
+          elsif at && %i[select reject sort uniq reverse].include?(meth)
+            @t[call] = [at]
+            @t[node] = [at]
+          end
+        end
       end
     end
 
@@ -417,7 +505,8 @@ module Crystalize
                when :lambda, :proc, :raise then [:unknown]
                else
                  d = @defs[meth.to_s]
-                 d && @t[d] ? @t[d] : [:unknown]
+                 nxt = d && @t[d]
+                 nxt || (d && @def_ret_cache[d]) || [:unknown]
                end
       end
 
@@ -428,6 +517,8 @@ module Crystalize
         return hash_read_type(node, ht, rest[0]) if ht
         at = rt.find { |x| x.is_a?(ArrayT) }
         return at.elem if at
+        # String#[int] / String#[int, int] -> String in Ruby
+        return [:string] if rt.include?(:string)
         [:unknown]
       when :[]=
         ht = rt.find { |x| x.is_a?(HashT) }
@@ -457,10 +548,18 @@ module Crystalize
         [:string]
       when :split, :chars
         [ArrayT.new(meth == :chars ? [:char] : [:string])]
+      when :flatten
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        inner = at && at.elem.find { |x| x.is_a?(ArrayT) }
+        return [inner] if inner
+        return [at] if at
+        [:unknown]
       when :size, :length, :count, :sum, :first, :last, :max, :round, :to_i
         [:int]
       when :dup
         rt
+      when :freeze, :to_str
+        rt # pass-through: dropped at emission
       when :fetch
         ht = rt.find { |x| x.is_a?(HashT) }
         return union(ht.values, ht.default) if ht
@@ -494,6 +593,8 @@ module Crystalize
 
     def hash_read_type(node, ht, key_node)
       k = literal_key(key_node)
+      # reads record the key type too (for empty-literal typing)
+      ht.key_types = union(ht.key_types, base_key_type(key_node)) if key_node
       if ht.literal
         if k && ht.keys.include?(k)
           ht.values
@@ -640,7 +741,18 @@ module Crystalize
       @scopes.pop
     end
 
-    def scope_set(name, t)
+    # Assignments merge into the outer scope when the variable already
+    # exists there (blocks share variables with their enclosing scope);
+    # block/def parameters always stay local.
+    def scope_set(name, t, local_only: false)
+      unless local_only
+        @scopes.reverse_each do |s|
+          if s.key?(name)
+            s[name] = union(s[name], t)
+            return
+          end
+        end
+      end
       @scopes.last[name] = union(@scopes.last[name] || [], t)
     end
 
