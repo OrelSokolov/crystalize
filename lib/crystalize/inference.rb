@@ -46,6 +46,8 @@ module Crystalize
       @module_functions = [] # method names given to module_function
       @def_ret_cache = {}.compare_by_identity # def node => return union
       @value_block_methods = {} # method name => true (block used as value)
+      @methods_owners = Hash.new { |h, k| h[k] = [] } # method name => [class names]
+      @class_full_names = {} # terminal class name => full const path
       @pending_proc_name = nil
       @hash_new = {}.compare_by_identity
       @hash_defproc = {}.compare_by_identity # Hash.new { |h, k| ... } blocks
@@ -216,6 +218,7 @@ module Crystalize
       when :class
         name_node, super_node, body = node.children
         cname = const_name(name_node)
+        @class_full_names[cname] = const_path(name_node)
         @class_stack << cname
         @class_super[cname] = const_name(super_node) if super_node
         push_scope
@@ -477,6 +480,10 @@ module Crystalize
       name, args_node, body = node.children
       mname = name.to_s
       @defs[mname] ||= node
+      cname = @class_stack.last
+      if cname
+        @methods_owners[mname] << cname unless @methods_owners[mname].include?(cname)
+      end
       @kwargs_methods[mname] = true if has_kw_args?(args_node)
       build_kwargs_info(node, mname, args_node)
       # &block used as a value (block[x] / block.call / if block):
@@ -556,6 +563,23 @@ module Crystalize
             scope_set(name, [recv.type], local_only: true)
           else
             scope_set(name, [:unknown], local_only: true)
+          end
+        end
+      end
+
+      # Block params typed from the methods called on them in the body
+      # (item.deleting? -> the only class defining deleting?): the
+      # multipass resolves this once methods_owners is populated.
+      unless hash_defproc_new?(call)
+        args_node.children.each do |a|
+          pname = a.children[0].to_s
+          pt = scope_get(pname)
+          next unless pt == [:unknown] || pt.include?(:unknown)
+          owner = sole_owner_of_methods_called_on(pname, body)
+          if owner
+            scope_set(pname, [InstanceT.new(owner)], local_only: true)
+            # re-type the body nodes referencing the param
+            retype_var_nodes(body, pname)
           end
         end
       end
@@ -846,6 +870,42 @@ module Crystalize
 
     def range_elem_type(node)
       union(type(node.children[0]), type(node.children[1]))
+    end
+
+    # All method names called on `var_name` inside `body`.
+    def methods_called_on(node, var_name, acc = [])
+      return acc unless node.is_a?(Parser::AST::Node)
+      if node.type == :send && node.children[0] &&
+         node.children[0].type == :lvar &&
+         node.children[0].children[0].to_s == var_name
+        acc << node.children[1] unless node.children[1] == :[]
+      end
+      node.children.each { |c| methods_called_on(c, var_name, acc) }
+      acc
+    end
+
+    # If exactly one class in the project defines ALL the methods called
+    # on the var, that class is the var's type.
+    def sole_owner_of_methods_called_on(var_name, body)
+      called = methods_called_on(body, var_name).uniq
+      return nil if called.empty?
+      candidates = nil
+      called.each do |m|
+        owners = @methods_owners[m.to_s]
+        return nil if owners.empty?
+        candidates = candidates ? candidates & owners : owners.dup
+        return nil if candidates.empty?
+      end
+      return nil unless candidates.size == 1
+      @class_full_names.fetch(candidates.first, candidates.first)
+    end
+
+    def retype_var_nodes(node, var_name)
+      return unless node.is_a?(Parser::AST::Node)
+      if %i[lvar arg].include?(node.type) && node.children[0].to_s == var_name
+        @t[node] = scope_get(var_name)
+      end
+      node.children.each { |c| retype_var_nodes(c, var_name) }
     end
 
     def block_used_as_value?(node, name)

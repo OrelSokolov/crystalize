@@ -380,6 +380,26 @@ class EmitterTest < Minitest::Test
     assert_includes out, "word[0, 1] == 'y'"
   end
 
+  def test_block_param_typed_from_called_methods
+    src = <<~RUBY
+      class Item
+        def active?
+          true
+        end
+      end
+      class Holder
+        def initialize(chunk)
+          @items = []
+          chunk.each do |item|
+            @items << item if item.active?
+          end
+        end
+      end
+    RUBY
+    out = convert(src)
+    assert_includes out, "@items = [] of Item"
+  end
+
   def test_string_append_becomes_reassignment
     out = convert("word = \"stem\"\nword << \"e\"")
     assert_includes out, %(word = word + "e")
