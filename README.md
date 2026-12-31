@@ -29,7 +29,18 @@ Convert a single file:
 
     crystalize file.rb file.cr
 
-Whole-project conversion (require graph, multiple files) comes later.
+Convert a whole project (tree in, tree out, requires rewritten):
+
+    crystalize project_dir/ output_dir/
+
+Project mode runs one shared type-inference pass over every file:
+call sites in the driver type parameters inside the library files.
+`require_relative` resolves against the requiring file, `require`
+against the project root; unresolved requires (stdlib/gems) pass
+through. The Ruby-compatible `#inspect` helper is emitted once as
+`_crystalize_compat.cr` at the output root and required by the files
+that need it. Files with unsupported constructs are refused with
+file:line diagnostics; the rest of the project still converts.
 
 ## Status
 
@@ -40,13 +51,13 @@ stdout as the Ruby original (`bundle exec rake ladder`):
 - 01-22: all convert, run and match stdout.
 - 16 (dynamic Ruby): refused with line-numbered diagnostics.
 
-Validated on a real gem: four modules of the pure-Ruby `text` gem
-(Levenshtein, Soundex, Metaphone, WhiteSimilarity, PorterStemming)
-convert and run with byte-identical output, including UTF-8 inputs,
-regex interpolation with constants and mutable-string idioms. RSpec
-syntax also converts onto Crystal's spec DSL
-(`expect(x).to eq(y)` -> `x.should eq(y)`); `let`/`subject` are
-refused with a clear message.
+Validated on a real gem: the pure-Ruby `text` gem converts as a whole
+project (`crystalize lib-dir out-dir`) and its Levenshtein, Soundex,
+Metaphone, WhiteSimilarity and PorterStemming modules run with
+byte-identical output, including UTF-8 inputs, regex interpolation
+with constants and mutable-string idioms. RSpec syntax also converts
+onto Crystal's spec DSL (`expect(x).to eq(y)` -> `x.should eq(y)`);
+`let`/`subject` are refused with a clear message.
 
 Implemented so far:
 
@@ -98,10 +109,12 @@ closing the problems each level exposes before moving on.
 ## Development
 
     bundle install
-    bundle exec rake test    # unit tests (minitest)
-    bundle exec rake ladder  # convert + verify every example
+    bundle exec rake test     # unit tests (minitest)
+    bundle exec rake ladder   # convert + verify every example
+    bundle exec rake project  # convert examples_project/ as a whole
 
-`bin/test-ladder` is the ladder runner; `out/` holds generated files.
+`bin/test-ladder` is the single-file runner, `bin/test-project` the
+project-mode runner; `out*/` holds generated files.
 
 ## License
 

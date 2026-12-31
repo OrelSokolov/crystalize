@@ -66,14 +66,19 @@ module Crystalize
 
     CRYSTAL
 
-    def initialize(inference)
+    def initialize(inference, require_map: {})
       @inf = inference
+      @require_map = require_map
       @lines = []
       @indent = 0
       @need_helper = false
       @class_stack = []
       @narrowed = []
       @visibility = nil
+    end
+
+    def needs_helper?
+      @need_helper
     end
 
     def emit(ast)
@@ -484,7 +489,7 @@ module Crystalize
       return nil unless args_node.children.all? { |a| a.type == :arg }
       return nil unless call.type == :send
       meth = call.children[1]
-      return nil if %i[each_with_index each_with_object].include?(meth)
+      return nil if %i[each_with_index each_with_object with_index].include?(meth)
       recv = call.children[0]
       rt = recv ? @inf.type(recv) : []
       return nil if rt.any? { |t| t.is_a?(Inference::HashT) }
@@ -794,7 +799,11 @@ module Crystalize
         end
         return ["#{meth} #{args_str(args)}", 90]
       when :require, :require_relative
-        # require is macro syntax in Crystal: no parentheses.
+        # Project mode maps require nodes to rewritten Crystal paths;
+        # single-file mode passes them through (macro syntax: no parens).
+        if (mapped = @require_map[node])
+          return ["require #{mapped.inspect}", 90]
+        end
         return ["#{meth} #{args_str(args)}", 90]
       when :proc, :lambda
         return ["#{meth}", 90]
@@ -868,6 +877,12 @@ module Crystalize
 
     def block_head(node)
       call, args_node, body = *node
+      # Ruby's map.with_index is Crystal's map_with_index.
+      if call.type == :send && call.children[1] == :with_index &&
+         call.children[0] && call.children[0].type == :send &&
+         call.children[0].children[1] == :map
+        return "#{ex(call.children[0].children[0], 90)}.map_with_index"
+      end
       if call.type == :send && call.children[0].nil?
         meth = call.children[1]
         if meth == :lambda

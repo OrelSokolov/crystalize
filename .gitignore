@@ -5,3 +5,4 @@ coverage/
 *.gem
 out/
 .crystal/
+out-project/

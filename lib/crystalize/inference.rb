@@ -20,10 +20,14 @@ module Crystalize
 
     attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map, :hash_empty
 
-    def initialize(ast)
+    # Accepts one AST or a list (project mode: all files share one
+    # inference run, so call sites in one file refine parameters in
+    # another).
+    def initialize(asts)
+      asts = [asts] unless asts.is_a?(Array)
       @t = {}
       @scopes = [{}]
-      @ivars = {} # ivar name => union of assigned types (flat, file-wide)
+      @ivars = {} # ivar name => union of assigned types (flat, project-wide)
       @class_stack = []
       @class_super = {}
       @init_calls = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
@@ -42,7 +46,7 @@ module Crystalize
       @proc_info_map = {}
       @current_def = nil
       @returns = []
-      pre_scan(ast)
+      pre_scan_defs_and_calls(asts)
       # Multiple passes: argument types discovered in one pass refine the
       # parameter types of the next, so types propagate through call chains
       # (driver -> similarity -> word_letter_pairs -> hash keys).
@@ -61,13 +65,22 @@ module Crystalize
         @proc_info_map = {}
         @current_def = nil
         @returns = []
-        walk(ast)
+        asts.each do |ast|
+          @scopes = [{}] # each file has its own top-level scope
+          @current_def = nil
+          @returns = []
+          walk(ast)
+        end
         # keep the def return types for the next pass (defs may be
         # walked after their call sites in source order)
         @defs.each do |mname, dnode|
           @def_ret_cache[dnode] = @t[dnode] if @t[dnode]
         end
       end
+    end
+
+    def pre_scan_defs_and_calls(asts)
+      asts.each { |ast| pre_scan(ast) }
     end
 
     def type(node)
@@ -539,7 +552,9 @@ module Crystalize
         return pt.ret if pt
         [:unknown]
       when :new
-        if recv.type == :const && recv.children[0].nil?
+        if recv.type == :const
+          # Any const path (Shapes::Square.new) registers evidence for
+          # the terminal class name.
           record_init_call(recv.children[1].to_s, rest)
         end
         [:unknown]
@@ -554,6 +569,9 @@ module Crystalize
         return [inner] if inner
         return [at] if at
         [:unknown]
+      when :sort, :uniq, :reverse
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        at ? [at] : [:unknown]
       when :size, :length, :count, :sum, :first, :last, :max, :round, :to_i
         [:int]
       when :dup

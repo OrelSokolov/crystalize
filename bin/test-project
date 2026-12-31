@@ -1,0 +1,43 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Project-mode ladder: convert examples_project/ as a whole and require
+# identical stdout from the Crystal build.
+
+ROOT = File.expand_path("..", __dir__)
+SRC = File.join(ROOT, "examples_project")
+OUT = File.join(ROOT, "out-project")
+
+require "fileutils"
+FileUtils.rm_rf(OUT)
+
+expected = `ruby #{File.join(SRC, "app.rb").inspect} 2>&1`
+
+conv = `bundle exec ruby #{File.join(ROOT, "bin", "crystalize").inspect} #{SRC.inspect} #{OUT.inspect} 2>&1`
+unless $?.success?
+  puts "FAIL           converter refused"
+  puts conv.split("\n").map { |l| "    | #{l}" }
+  exit 1
+end
+
+actual = `crystal run #{File.join(OUT, "app.cr").inspect} 2>&1`
+
+if actual == expected
+  puts "PASS           project (4 files, cross-file typing)"
+  exit 0
+else
+  puts "FAIL           project"
+  if actual =~ /error/i || !$?.success?
+    puts actual.split("\n").first(10).map { |l| "    | #{l}" }
+  else
+    e = expected.split("\n")
+    a = actual.split("\n")
+    e.each_with_index do |line, i|
+      if line != a[i]
+        puts "    | line #{i + 1}: expected #{line.inspect}, got #{a[i].inspect}"
+        break
+      end
+    end
+  end
+  exit 1
+end

@@ -12,4 +12,9 @@ task :ladder do
   sh "bundle exec ruby bin/test-ladder"
 end
 
+desc "Convert examples_project/ as a whole and verify Crystal output"
+task :project do
+  sh "bundle exec ruby bin/test-project"
+end
+
 task default: :test

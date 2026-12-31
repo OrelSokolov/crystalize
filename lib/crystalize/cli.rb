@@ -10,15 +10,25 @@ module Crystalize
 
     def run(argv)
       if argv.empty? || argv.first == "-h" || argv.first == "--help"
-        puts USAGE
+        puts "Usage: crystalize file.rb file.cr"
+        puts "       crystalize project_dir/ output_dir/"
         return 0
       end
       unless argv.size == 2
-        STDERR.puts USAGE
+        STDERR.puts "Usage: crystalize file.rb file.cr   |   crystalize project_dir/ output_dir/"
         return 2
       end
 
       input, output = argv
+
+      if File.directory?(input)
+        return convert_project(input, output)
+      end
+      if File.directory?(output)
+        STDERR.puts "crystalize: output must be a file path when input is a file"
+        return 2
+      end
+
       begin
         source = File.read(input)
       rescue Errno::ENOENT
@@ -39,6 +49,22 @@ module Crystalize
 
       File.write(output, crystal)
       0
+    end
+
+    private
+
+    def convert_project(input, output)
+      stats = ProjectConverter.convert_project(input, output)
+      stats.issues.each { |issue| STDERR.puts "#{input}/#{issue}" }
+      unless stats.refused.empty?
+        STDERR.puts "crystalize: refused #{stats.refused.size} file(s): #{stats.refused.join(", ")}"
+      end
+      puts "crystalize: wrote #{stats.written.size} file(s) to #{output}"
+      puts "crystalize: compat helper at #{output}/#{stats.helper_path}" if stats.helper_path
+      stats.success? ? 0 : 1
+    rescue ArgumentError, Parser::SyntaxError => e
+      STDERR.puts "crystalize: #{e.message}"
+      2
     end
   end
 end
