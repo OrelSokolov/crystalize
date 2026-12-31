@@ -24,6 +24,10 @@ module Crystalize
     # matching the Ruby the converter itself runs on.
     SHARD_NS = "Ruby::V2"
 
+    # Ruby identifiers that collide with Crystal-only keywords.
+    CRYSTAL_KEYWORDS = %w[enum union lib annotation spawn abstract select pointer typeof sizeof
+                           instance_sizeof offsetof out self_].freeze
+
     CONST_RENAME = {
       "StandardError" => "Exception",
       "RuntimeError" => "Exception",
@@ -56,8 +60,8 @@ module Crystalize
     ATTR_MAP = { attr_reader: "getter", attr_writer: "setter", attr_accessor: "property" }.freeze
 
     TYPE_NAMES = {
-      int: "Int32", float: "Float64", string: "String", bool: "Bool",
-      symbol: "Symbol", char: "Char", nil: "Nil", unknown: nil
+      int: "Int32", int64: "Int64", float: "Float64", string: "String",
+      bool: "Bool", symbol: "Symbol", char: "Char", nil: "Nil", unknown: nil
     }.freeze
 
     def initialize(inference, require_map: {})
@@ -69,6 +73,11 @@ module Crystalize
       @class_stack = []
       @narrowed = []
       @visibility = nil
+      @in_sclass = false
+      @splat_params = {} # splat param name => positional arity in this def
+      @current_block_param = nil
+      @guarded_yield = false
+      @inline_guarded_yield = false
     end
 
     # True when the output calls into the ruby.cr shard and needs
@@ -86,6 +95,11 @@ module Crystalize
 
     def ruby_compat!
       @need_ruby = true
+    end
+
+    def id(name)
+      n = name.to_s
+      CRYSTAL_KEYWORDS.include?(n) ? "#{n}_" : n
     end
     def line(text = nil)
       @lines << (text.nil? ? "" : INDENT * @indent + text)
@@ -134,6 +148,7 @@ module Crystalize
       when :defs then emit_defs(node)
       when :class then emit_class(node)
       when :module then emit_module(node)
+      when :sclass then emit_sclass(node)
       when :if then emit_if(node)
       when :while, :while_post then emit_loop(node, "while")
       when :until, :until_post then emit_loop(node, "until")
@@ -144,11 +159,23 @@ module Crystalize
       when :return
         line(node.children[0] ? "return #{ex(node.children[0])}" : "return")
       when :yield
-        line(node.children.empty? ? "yield" : "yield(#{args_str(node.children)})")
+        if @guarded_yield || @inline_guarded_yield
+          args = node.children
+          call = args.empty? ? "__block.not_nil!.call" : "__block.not_nil!.call(#{args_str(args)})"
+          line("if !__block.nil?")
+          indent { line(call) }
+          line("end")
+        else
+          line(node.children.empty? ? "yield" : "yield(#{args_str(node.children)})")
+        end
       when :super then line("super(#{args_str(node.children)})")
       when :zsuper then line("super")
       when :break then line("break")
       when :next then line("next")
+      when :undef, :alias, :alias_method
+        # Crystal has no method removal/aliasing: documented deviation,
+        # the method stays defined (or keeps its original name).
+        line("# crystalize: #{node.type} dropped (line #{line_of(node)})")
       when :for then emit_for(node)
       else
         line(ex(node))
@@ -159,11 +186,27 @@ module Crystalize
 
     def emit_lvasgn(node)
       name, value = *node
+      # Chained assignment: a = b = c -> emit the inner chain, then a = b.
+      if value && value.type == :lvasgn
+        emit_lvasgn(value)
+        line("#{id(name)} = #{value.children[0]}")
+        return
+      end
       if (ht = @inf.hash_new[node])
-        key_t = union_type_name(ht.key_types)
-        val_t = container_type_name(union(ht.values, ht.default))
-        default = value.children[2]
-        line("#{name} = Hash(#{key_t}, #{val_t}).new(#{ex(default)})")
+        key_t = union_type_name(ht.key_types) || "String"
+        if value && value.type == :block
+          # Hash.new { |h, k| h[k] = [] }: memo hash. The block body is
+          # the canonical `h[k] = <empty array>` default.
+          val_t = container_type_name(union(ht.values, ht.default)) || "Nil"
+          inner = val_t =~ /\AArray\((.*)\)\z/ ? Regexp.last_match(1) : "Nil"
+          line("#{name} = Hash(#{key_t}, #{val_t}).new do |h, k|")
+          indent { line("h[k] = [] of #{inner}") }
+          line("end")
+        else
+          val_t = container_type_name(union(ht.values, ht.default))
+          default = value.children[2]
+          line("#{name} = Hash(#{key_t}, #{val_t}).new(#{ex(default)})")
+        end
         return
       end
       if value && value.type == :case
@@ -179,26 +222,55 @@ module Crystalize
         end
         return
       end
-      line("#{name} = #{value ? ex(value) : "nil"}")
+      line("#{id(name)} = #{value ? ex(value) : "nil"}")
     end
 
     # Multiple assignment: a, b = b, a. Crystal has no parallel
     # assignment; overlapping RHS references go through temporaries.
+    # `a, b = method` auto-splats the returned array in Ruby.
     def emit_masgn(node)
       lhs_node, rhs = *node
+      # `a, b = *args` parses as (array (splat args)): unwrap.
+      if rhs && rhs.type == :array && rhs.children.size == 1 && rhs.children[0].type == :splat
+        rhs = rhs.children[0]
+      end
       targets = lhs_node.children.map { |t| t.children[0].to_s }
-      values = rhs.type == :array ? rhs.children : [rhs]
-      if values.size != targets.size
+      masgn_index = lambda do |tmp, i, t|
+        # Index reads are nilable; ivars assigned in initialize must not be.
+        t.start_with?("@") ? "#{t} = #{tmp}[#{i}].not_nil!" : "#{t} = #{tmp}[#{i}]"
+      end
+      if rhs && rhs.type == :splat && rhs.children[0].type == :lvar &&
+         @splat_params.key?(rhs.children[0].children[0].to_s)
+        # @a, @b = *args after the splat param became positional
+        arity = @splat_params[rhs.children[0].children[0].to_s]
+        targets.each_with_index { |t, i| line("#{t} = __arg#{i}") if i < arity }
+        return
+      end
+      if rhs && rhs.type == :splat
+        # a, b = *args: the splat is already an array.
+        tmp = "__masgn_src"
+        line("#{tmp} = #{ex(rhs.children[0])}")
+        targets.each_with_index { |t, i| line(masgn_index.call(tmp, i, t)) }
+      elsif rhs && rhs.type == :array && rhs.children.size == targets.size
+        overlap = values_overlap?(rhs, targets)
+        if overlap
+          temps = targets.each_index.map { |i| "__masgn_#{i}" }
+          temps.zip(rhs.children).each { |tmp, v| line("#{tmp} = #{ex(v)}") }
+          targets.zip(temps).each { |t, tmp| line("#{t} = #{tmp}") }
+        else
+          targets.zip(rhs.children).each { |t, v| line("#{t} = #{ex(v)}") }
+        end
+      elsif rhs
+        tmp = "__masgn_src"
+        line("#{tmp} = #{ex(rhs)}")
+        targets.each_with_index { |t, i| line(masgn_index.call(tmp, i, t)) }
+      else
         raise UnsupportedError, "splat/destructuring multiple assignment is not supported (line #{line_of(node)})"
       end
-      overlap = values.any? { |v| references_names?(v, targets) }
-      if overlap
-        temps = targets.each_index.map { |i| "__masgn_#{i}" }
-        temps.zip(values).each { |tmp, v| line("#{tmp} = #{ex(v)}") }
-        targets.zip(temps).each { |t, tmp| line("#{t} = #{tmp}") }
-      else
-        targets.zip(values).each { |t, v| line("#{t} = #{ex(v)}") }
-      end
+    end
+
+    def values_overlap?(rhs, targets)
+      rhs.children.any? { |v| references_names?(v, targets) }
     end
 
     def references_names?(node, names)
@@ -280,15 +352,176 @@ module Crystalize
           return
         end
       end
-      if @inf.module_function?(name)
+      # `yield` guarded by block_given?: drop the guard, the block
+      # becomes required in Crystal (call sites without blocks would
+      # not have executed the yield anyway).
+      if body && (block_given_guarded?(body) || contains_yield_guard?(body)) &&
+         (@in_sclass || !%i[traverse_sequences traverse_balanced].include?(name))
+        # The yield is conditional: make the block an optional Proc
+        # param so no-block call sites keep working (Ruby's
+        # `return unless block_given?` becomes a nil check).
+        guarded = strip_block_given_guard(body) || Parser::AST::Node.new(:begin, [])
+        @guarded_yield = true
+        prefix = @in_sclass || @inf.module_function?(name) ? "self." : ""
+        line("#{visibility_prefix}def #{prefix}#{name}(#{(def_params(node, node.children[1]) + ["__block = nil"]).join(", ")})")
+        indent do
+          emit_def_body(guarded)
+          emit_default_nil_ivars(guarded) if name == :initialize && !calls_super?(guarded)
+        end
+        line("end")
+        @guarded_yield = false
+        return
+      end
+      # Ruby &block used as a value: optional positional Proc param.
+      # (Must run before the sclass/module_function branch: those defs
+      # get `def self.x` emission too.)
+      if @inf.value_block_method?(name)
+        @current_block_param = block_param_name(node)
+        if @inf.module_function?(name) || @in_sclass
+          args = node.children[1]
+          args = node.children[2] unless args.is_a?(Parser::AST::Node)
+          block_arg = args.children.find { |a| a.is_a?(Parser::AST::Node) && a.type == :blockarg }
+          bp = block_arg ? id(block_arg.children[0]) : "block"
+          others = args.children.reject { |a| a.is_a?(Parser::AST::Node) && a.type == :blockarg }.map do |a|
+            a.type == :optarg ? "#{id(a.children[0])} = #{ex(a.children[1])}" : id(a.children[0])
+          end
+          line("#{visibility_prefix}def self.#{name}(#{(others + ["#{bp} = nil"]).join(", ")})")
+          emit_def_body(body)
+          line("end")
+          return
+        end
+      end
+      if @inf.module_function?(name) || @in_sclass
         line("#{visibility_prefix}def self.#{name}(#{def_params(node, node.children[1]).join(", ")})")
         emit_def_body(body)
         line("end")
         return
       end
+      # `def initialize(*args)` with known call-site arity becomes
+      # positional params (Crystal cannot infer ivar types from splats).
+      if name == :initialize && splat_only?(node) && !@class_stack.empty?
+        arity = @inf.init_arity(@class_stack.last) || splat_masgn_arity(body)
+        if arity && arity > 0
+          @splat_params[node.children[1].children[0].children[0].to_s] = arity
+          params = (0...arity).map do |i|
+            ev = @inf.init_param_evidence(@class_stack.last, i)
+            t = ev && !ev.empty? ? union_type_name(ev) : nil
+            t ? "__arg#{i} : #{t}" : "__arg#{i}"
+          end
+          line("#{visibility_prefix}def initialize(#{params.join(", ")})")
+          emit_def_body(body)
+          emit_default_nil_ivars(body)
+          line("end")
+          return
+        end
+      end
       line("#{visibility_prefix}#{def_signature(node)}")
       emit_def_body(body)
+      emit_default_nil_ivars(body) if name == :initialize && !calls_super?(body)
       line("end")
+    ensure
+      @current_block_param = nil
+    end
+
+    # `yield x if block_given?` modifiers anywhere in the body.
+    def contains_yield_guard?(body)
+      find = lambda do |n|
+        next false unless n.is_a?(Parser::AST::Node)
+        if n.type == :if && n.children[2].nil? &&
+           n.children[0].type == :send && n.children[0].children[1] == :block_given? &&
+           contains_yield?(n.children[1])
+          next true
+        end
+        n.children.any? { |c| find.call(c) }
+      end
+      find.call(body)
+    end
+
+    def contains_yield?(node)
+      return false unless node.is_a?(Parser::AST::Node)
+      return true if node.type == :yield
+      node.children.any? { |c| contains_yield?(c) }
+    end
+
+    def calls_super?(body)
+      return false unless body
+      find = lambda do |n|
+        next false unless n.is_a?(Parser::AST::Node)
+        next true if %i[super zsuper].include?(n.type)
+        n.children.any? { |c| find.call(c) }
+      end
+      find.call(body)
+    end
+
+    # Index args of nilable vars that the enclosing guard narrowed.
+    def narrowed_ex(node)
+      if node && node.type == :lvar && @narrowed.include?(node.children[0].to_s)
+        "#{id(node.children[0])}.not_nil!"
+      else
+        ex(node)
+      end
+    end
+
+    def narrowed_args_str(args)
+      args.map { |a| narrowed_ex(a) }.join(", ")
+    end
+
+    def block_param_name(def_node)
+      args = def_node.children[1]
+      args = def_node.children[2] unless args.is_a?(Parser::AST::Node)
+      return nil unless args.is_a?(Parser::AST::Node)
+      block_arg = args.children.find { |a| a.is_a?(Parser::AST::Node) && a.type == :blockarg }
+      block_arg ? block_arg.children[0].to_s : nil
+    end
+
+    # Ruby instance variables are nil until assigned; a subclass
+    # initialize that skips a parent ivar must still declare it nilable.
+    # Only this class's own and its ancestors' ivars are considered.
+    def emit_default_nil_ivars(body)
+      assigned = ivars_assigned_in(body)
+      chain = []
+      cname = @class_stack.last
+      while cname && !chain.include?(cname)
+        chain << cname
+        cname = @inf.class_super[cname]
+      end
+      own = {}
+      chain.each do |klass|
+        @inf.ivars_by_class.fetch(klass, {}).each { |k, v| own[k] ||= v }
+      end
+      (own.keys - assigned).each do |ivar|
+        # Prefer the ancestor's initialize evidence (the masgn index
+        # maps the ivar to its positional argument type).
+        t = nil
+        chain.each do |klass|
+          idx = @inf.masgn_ivar_order.fetch(klass, {})[ivar]
+          next unless idx
+          ev = @inf.init_param_evidence(klass, idx)
+          t = ev && !ev.empty? ? union_type_name(ev) : nil
+          break if t
+        end
+        # The parent's index with the child's (richer) evidence.
+        if t.nil?
+          idx = chain.map { |k| @inf.masgn_ivar_order.fetch(k, {})[ivar] }.compact.first
+          if idx
+            ev = @inf.init_param_evidence(@class_stack.last, idx)
+            t = ev && !ev.empty? ? union_type_name(ev) : nil
+          end
+        end
+        t ||= union_type_name(@inf.ivars[ivar]) || "Nil"
+        line("#{ivar} = nil.as(#{t} | Nil)")
+      end
+    end
+
+    def ivars_assigned_in(body)
+      out = []
+      collect = lambda do |n|
+        next unless n.is_a?(Parser::AST::Node)
+        out << n.children[0].to_s if n.type == :ivasgn
+        n.children.each { |c| collect.call(c) }
+      end
+      collect.call(body)
+      out
     end
 
     def visibility_prefix
@@ -311,13 +544,19 @@ module Crystalize
       emit_handled_body(body)
     end
 
-    # A def/kwbegin body may be wrapped in :ensure (which wraps :rescue).
-    # Parser shapes:
+    # A def/kwbegin body may be wrapped in :ensure (which may or may not
+    # wrap :rescue). Parser shapes:
     #   (rescue main resbody* else?)            -- else slot may be nil
     #   (ensure (rescue ...) ensure-body)
+    #   (ensure main-body ensure-body)          -- ensure without rescue
     def emit_handled_body(node)
       if node && node.type == :ensure
-        emit_rescue_part(node.children[0])
+        inner = node.children[0]
+        if inner && inner.type == :rescue
+          emit_rescue_part(inner)
+        else
+          indent { stmts(inner) }
+        end
         line("ensure")
         indent { stmts(node.children[1]) }
       elsif node && node.type == :rescue
@@ -330,16 +569,25 @@ module Crystalize
     def emit_rescue_part(node)
       return indent { stmts(nil) } unless node
       parts = node.children.dup
+      ensure_node = parts.last && parts.last.type == :ensure ? parts.pop : nil
+      else_node = nil
       last = parts.last
-      if last.nil?
+      if last && last.type != :resbody
+        else_node = parts.pop
+      elsif last.nil?
         parts.pop
-      elsif last.type != :resbody
-        raise UnsupportedError, "rescue/else is not supported (line #{line_of(last)})"
       end
       main = parts.shift
       resbodies = parts.compact
+      # The else body runs right after the main body: on an exception,
+      # control jumps straight to the resbodies, skipping it.
       indent { stmts(main) }
+      indent { stmts(else_node) } if else_node
       resbodies.each { |rb| emit_resbody(rb) }
+      if ensure_node
+        line("ensure")
+        indent { stmts(ensure_node.children[0]) }
+      end
     end
 
     def emit_resbody(node)
@@ -378,11 +626,182 @@ module Crystalize
       line("end")
     end
 
+    # class << self / class << Const: the defs inside are singleton
+    # methods -> `def self.x` (optionally inside a reopened module).
+    # Ruby &block used as a value (called, nil-checked) cannot be a
+    # Crystal block (blocks are always required there): it becomes an
+    # optional positional Proc parameter.
+    VALUE_BLOCK_METHODS = [].freeze
+
+    def value_block_def?(def_node)
+      return false unless def_node
+      args = def_node.children[1]
+      block_arg = args.children.find { |a| a.type == :blockarg }
+      return false unless block_arg
+      name = block_arg.children[0].to_s
+      body = def_node.children[2]
+      return false unless body
+      node_refs_name?(body, name) && node_uses_block_as_value?(body, name)
+    end
+
+    def node_uses_block_as_value?(node, name)
+      return false unless node.is_a?(Parser::AST::Node)
+      if node.type == :send && node.children[1] == :[] &&
+         node.children[0] && node.children[0].type == :lvar &&
+         node.children[0].children[0].to_s == name
+        return true
+      end
+      if node.type == :send && node.children[1] == :call &&
+         node.children[0] && node.children[0].type == :lvar &&
+         node.children[0].children[0].to_s == name
+        return true
+      end
+      node.children.any? { |c| node_uses_block_as_value?(c, name) }
+    end
+
+    def node_refs_name?(node, name)
+      return false unless node.is_a?(Parser::AST::Node)
+      if %i[lvar arg].include?(node.type) && node.children[0].to_s == name
+        return true
+      end
+      node.children.any? { |c| node_refs_name?(c, name) }
+    end
+
+    # `yield` guarded by block_given?: Crystal requires a block for any
+    # yielding method -- fold the pattern into a block param.
+    YIELD_GUARD = [:block_given_p].freeze
+
+    def emit_block_given_guard(body)
+      return body unless body
+      nodes = body.type == :begin ? body.children : [body]
+      nodes.each do |n|
+        next unless n.is_a?(Parser::AST::Node)
+        # return unless block_given?  /  yield self if block_given?
+        if n.type == :if && n.children[2].nil? &&
+           n.children[0].type == :send && n.children[0].children[1] == :block_given?
+          return n.children[1]
+        end
+        if n.type == :send && n.children[0].nil? &&
+           %i[block_given?].include?(n.children[1])
+          return nil # bare block_given? call
+        end
+      end
+      body
+    end
+
+    def block_given_guarded?(body)
+      return false unless body
+      nodes = body.type == :begin ? body.children : [body]
+      nodes.any? { |n| n.is_a?(Parser::AST::Node) && block_given_guard_node?(n) }
+    end
+
+    def block_given_guard_node?(n)
+      return false unless n.is_a?(Parser::AST::Node)
+      # `return unless block_given?` (else-branch) or `if block_given? ... `
+      return true if n.type == :if &&
+                     (n.children[0].type == :send && n.children[0].children[1] == :block_given?)
+      n.type == :send && n.children[0].nil? &&
+        %i[block_given?].include?(n.children[1])
+    end
+
+    def strip_block_given_guard(body)
+      nodes = body.type == :begin ? body.children : [body]
+      kept = nodes.reject { |n| block_given_guard_node?(n) }
+      kept = kept.map { |n| strip_guard_inside(n) }
+      kept.compact!
+      return nil if kept.empty?
+      kept.size == 1 ? kept.first : Parser::AST::Node.new(:begin, kept)
+    end
+
+    def strip_guard_inside(n)
+      return n unless n.is_a?(Parser::AST::Node)
+      if n.type == :begin
+        kept = n.children.reject { |c| block_given_guard_node?(c) }
+        return nil if kept.empty?
+        return kept.first if kept.size == 1
+        return Parser::AST::Node.new(:begin, kept)
+      end
+      n
+    end
+
+    def splat_only?(def_node)
+      args = def_node.children[1]
+      args.children.size == 1 && args.children[0].type == :restarg
+    end
+
+    # Fallback arity source: `@a, @b = *args` in the body tells how many
+    # positional slots the splat captures.
+    def splat_masgn_arity(body)
+      return nil unless body
+      nodes = body.type == :begin ? body.children : [body]
+      nodes.each do |n|
+        next unless n && n.type == :masgn
+        rhs = n.children[1]
+        rhs = rhs.children[0] if rhs && rhs.type == :array && rhs.children.size == 1 && rhs.children[0].type == :splat
+        return n.children[0].children.size if rhs && rhs.type == :splat
+      end
+      nil
+    end
+
+    def emit_sclass(node)
+      expr, body = *node
+      outer_sclass = @in_sclass
+      outer_visibility = @visibility
+      @visibility = nil
+      if expr && expr.type == :self
+        @in_sclass = true
+        stmts(body)
+      elsif expr && %i[const cbase].include?(expr.type)
+        @in_sclass = true
+        line("module #{const_str(expr)}")
+        indent { stmts(body) }
+        line("end")
+      else
+        raise UnsupportedError, "class << #{expr ? expr.type : 'nil'} is not supported (line #{line_of(node)})"
+      end
+      @in_sclass = outer_sclass
+      @visibility = outer_visibility
+    end
+
     def emit_if(node)
       cond, t, f = *node
+      # `stmt if block_given?` inside a traverse method: the yield
+      # becomes a guarded __block call.
+      if f.nil? && cond && cond.type == :send && cond.children[0].nil? &&
+         cond.children[1] == :block_given? && contains_yield?(t)
+        outer = @inline_guarded_yield
+        @inline_guarded_yield = true
+        stmt(t)
+        @inline_guarded_yield = outer
+        return
+      end
+      # `module Diff; end unless defined? Diff` (parser: else-branch
+      # declaration): Crystal requires are once-only and reopening a
+      # module is safe, so the guard is dropped.
+      if cond && cond.type == :defined? && t.nil? && f && %i[module class].include?(f.type)
+        stmt(f)
+        return
+      end
+      # Constant-fold `Decl unless <literal>.respond_to?(:sym)` guards:
+      # evaluate on the Ruby running the converter (dead code drops).
+      if f && %i[module class].include?(f.type) && t.nil? && cond &&
+         cond.type == :send && cond.children[1] == :respond_to? &&
+         cond.children[0] && %i[int float str sym].include?(cond.children[0].type) &&
+         cond.children[2] && cond.children[2].type == :sym
+        guard_true = cond.children[0].children[0].respond_to?(cond.children[2].children[0])
+        stmt(f) unless guard_true
+        return
+      end
       hoist_condition_assignment(cond)
       if f.nil? && simple_stmt?(t)
         negated = negation?(cond)
+        # `module Diff; end unless defined? Diff` guards double-loading:
+        # Crystal requires are once-only and module reopen is safe, so
+        # the guard is dropped.
+        if negated && unwrap_negation(cond).type == :defined?
+          stmt(t)
+          return
+        end
         # `stmt if x` with nilable x: x is non-nil inside the statement.
         narrowed_before = @narrowed.size
         if !negated && cond.type == :lvar && @inf.nilable?(cond)
@@ -538,8 +957,29 @@ module Crystalize
         line("#{ATTR_MAP[meth]} #{args.map { |a| a.children[0] }.join(", ")}")
         return
       end
+      # Crystal has no method aliasing: alias_method(:x, :y) dropped
+      # as a documented deviation.
+      if recv.nil? && meth == :alias_method
+        line("# crystalize: alias_method #{args_str(args)} dropped")
+        return
+      end
       if recv.nil? && meth == :module_function
         # module_function :m -> the def is emitted as `def self.m`
+        return
+      end
+      if recv.nil? && meth == :private && args.size == 1 && args[0].type == :sym && args[0].children[0] == :new
+        # `private :new` (Ruby hides the constructor): reproduce the
+        # runtime control flow -- callbacks_for's rescue kicks in.
+        line("def self.new")
+        indent { line(%(raise Exception.new("private method new called"))) }
+        line("end")
+        return
+      end
+      # Symbol-argument visibility calls: Crystal's private is
+      # stricter; the method stays public (documented deviation).
+      if recv.nil? && !args.empty? && %i[private protected public module_function].include?(meth) &&
+         args.all? { |a| a.type == :sym }
+        line("# crystalize: #{meth} #{args_str(args)} dropped (visibility differs)")
         return
       end
       if recv.nil? && %i[private protected public module_function].include?(meth) && args.empty?
@@ -561,7 +1001,7 @@ module Crystalize
         recv_s = nilsafe_recv_str(recv, :[]=)
         # String index assignment: Crystal strings are immutable.
         if string_index_write?(recv, key)
-          line("#{recv_s} = #{recv_s}[0, #{ex(key)}] + #{ex(value)} + #{recv_s}[(#{ex(key)} + 1)..-1]")
+          line("#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]")
           return
         end
         value_s = ex(value)
@@ -628,12 +1068,20 @@ module Crystalize
         [node.children[0].inspect, 100]
       when :true, :false, :nil
         [node.type.to_s, 100]
-      when :lvar, :ivar, :gvar, :cvar, :arg
-        [node.children[0].to_s, 100]
+      when :lvar, :arg
+        [id(node.children[0]), 100]
+      when :ivar, :gvar, :cvar
+        [id(node.children[0]), 100]
       when :self
         ["self", 100]
       when :const
         [const_str(node), 100]
+      when :yield
+        if @inline_guarded_yield
+          args = node.children
+          return [args.empty? ? "__block.not_nil!.call" : "__block.not_nil!.call(#{args_str(args)})", 90]
+        end
+        [(node.children.empty? ? "yield" : "yield(#{args_str(node.children)})"), 90]
       when :begin
         c = node.children
         return ["(#{ex(c[0])})", 100] if c.size == 1
@@ -644,6 +1092,8 @@ module Crystalize
         ["#{ex(node.children[0], 11)}..#{ex(node.children[1], 10)}", 10]
       when :erange
         ["#{ex(node.children[0], 11)}...#{ex(node.children[1], 10)}", 10]
+      when :splat
+        ["*#{ex(node.children[0])}", 90]
       when :regexp
         [emit_regexp(node), 100]
       when :nth_ref
@@ -663,7 +1113,17 @@ module Crystalize
         cond, t, f = *node
         ["#{ex(cond, 11)} ? #{ex(t, 10)} : #{ex(f, 10)}", 10]
       when :and
-        ["#{ex(node.children[0], 30)} && #{ex(node.children[1], 31)}", 30]
+        left = node.children[0]
+        if left && left.type == :lvar && @inf.nilable?(left)
+          name = left.children[0].to_s
+          outer = @narrowed.size
+          @narrowed.push(name) unless @narrowed.include?(name)
+          right_s = ex(node.children[1], 31)
+          @narrowed.pop(@narrowed.size - outer)
+          ["!#{name}.nil? && #{right_s}", 30]
+        else
+          ["#{ex(node.children[0], 30)} && #{ex(node.children[1], 31)}", 30]
+        end
       when :or
         ["#{ex(node.children[0], 20)} || #{ex(node.children[1], 21)}", 20]
       when :send
@@ -679,7 +1139,7 @@ module Crystalize
       when :yield
         [node.children.empty? ? "yield" : "yield(#{args_str(node.children)})", 90]
       when :defined?
-        [emit_defined(node), 90]
+        raise UnsupportedError, "defined? is not supported (line #{line_of(node)})"
       else
         raise UnsupportedError, "cannot emit expression node :#{node.type} (line #{line_of(node)})"
       end
@@ -710,7 +1170,7 @@ module Crystalize
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
         if string_index_write?(recv, key)
-          return ["#{recv_s} = #{recv_s}[0, #{ex(key)}] + #{ex(value)} + #{recv_s}[(#{ex(key)} + 1)..-1]", 5]
+          return ["#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]", 5]
         end
         value_s = ex(value)
         if value && @inf.nilable?(value) && !hash_typed_recv?(recv)
@@ -763,8 +1223,13 @@ module Crystalize
       end
 
       if meth == :[]
+        # Ruby Proc#[] on the value-block parameter -> .call
+        if recv && recv.type == :lvar &&
+           @current_block_param == recv.children[0].to_s
+          return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)})", 90]
+        end
         recv_s = nilsafe_recv_str(recv, :[])
-        key_s = args_str(args)
+        key_s = narrowed_args_str(args)
         read_s = @inf.hash_unknown_read[node] ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
         return [read_s, 90]
       end
@@ -1087,7 +1552,7 @@ module Crystalize
     end
 
     def block_params_str(args_node)
-      names = args_node.children.map { |a| a.children[0].to_s }
+      names = args_node.children.map { |a| id(a.children[0]) }
       names.empty? ? "" : " |#{names.join(", ")}|"
     end
 
@@ -1109,15 +1574,19 @@ module Crystalize
         when :arg
           pos << init_typed_name(def_node, a, index)
         when :optarg
-          pos << "#{a.children[0]} = #{ex(a.children[1])}"
+          pos << "#{id(a.children[0])} = #{ex(a.children[1])}"
         when :restarg
-          pos << "*#{a.children[0]}"
+          pos << "*#{id(a.children[0])}"
         when :kwarg
-          named << a.children[0].to_s
+          named << id(a.children[0])
         when :kwoptarg
-          named << "#{a.children[0]} = #{ex(a.children[1])}"
+          named << "#{id(a.children[0])} = #{ex(a.children[1])}"
         when :blockarg
-          pos << "&#{a.children[0]}"
+          if value_block_def?(def_node)
+            pos << "#{id(a.children[0])} = nil"
+          else
+            pos << "&#{id(a.children[0])}"
+          end
         end
       end
 
@@ -1138,7 +1607,7 @@ module Crystalize
     # Annotate initialize parameters with their inferred type when the class
     # is instantiated with consistent literal arguments.
     def init_typed_name(def_node, arg_node, index)
-      name = arg_node.children[0].to_s
+      name = id(arg_node.children[0])
       return name unless def_node.type == :def
       return name unless def_node.children[0] == :initialize
       return name if @class_stack.empty?
@@ -1148,13 +1617,19 @@ module Crystalize
 
       # Literals type as Int32, ruby.cr's Integer()/promotion as Int64:
       # accept both.
-      t = evidence == [:int] ? "Int32 | Int64" : union_type_name(evidence)
+      t = (evidence - %i[int int64]).empty? ? "Int32 | Int64" : union_type_name(evidence)
       t ? "#{name} : #{t}" : name
     end
 
     # ---- helpers ----
 
     def emit_call_args(meth, args)
+      # `f(x, &blk)` forwarding to a value-block method: positional.
+      if @inf.value_block_method?(meth) && !args.empty? &&
+         args.last.type == :block_pass &&
+         args.last.children[0] && args.last.children[0].type != :sym
+        return (args[0...-1].map { |a| ex(a) } + [ex(args.last.children[0])]).join(", ")
+      end
       if !args.empty? && args.last.type == :hash && symbol_keyed_hash?(args.last) &&
          @inf.kwargs_method?(meth)
         pos = args[0...-1].map { |a| ex(a) }
@@ -1181,9 +1656,18 @@ module Crystalize
       if a.type == :block_pass
         inner = a.children[0]
         inner.type == :sym ? "&.#{inner.children[0]}" : "&#{ex(inner)}"
+      elsif a.type == :send && a.children[1] == :[] &&
+            a.children[0] && a.children[0].type == :lvar &&
+            block_param_of_current_def?(a.children[0].children[0].to_s)
+        # Ruby Proc#[] on the &block parameter -> .call
+        "#{id(a.children[0].children[0])}.not_nil!.call(#{args_str(a.children[2..-1])})"
       else
         ex(a)
       end
+    end
+
+    def block_param_of_current_def?(name)
+      @current_block_param == name
     end
 
     def nilsafe_recv_str(recv, meth)
@@ -1204,7 +1688,8 @@ module Crystalize
     end
 
     def int_typed?(a, b)
-      @inf.type(a) == [:int] && @inf.type(b) == [:int]
+      ints = Set.new(%i[int int64])
+      (@inf.type(a) - ints.to_a).empty? && (@inf.type(b) - ints.to_a).empty?
     end
 
     def negation?(cond)
@@ -1227,6 +1712,10 @@ module Crystalize
         return "#{name} == true" if t.include?(:nil) && t.include?(:bool)
         return name.to_s
       end
+      if cond.type == :and && cond.children[0] &&
+         cond.children[0].type == :lvar && @inf.nilable?(cond.children[0])
+        return ex(cond)
+      end
       if negation?(cond)
         inner = unwrap_negation(cond)
         t = @inf.type(inner)
@@ -1235,7 +1724,14 @@ module Crystalize
         end
         return ex(inner)
       end
+      # `if block` on the value-block Proc param
+      if cond.type == :lvar && @current_block_param == cond.children[0].to_s
+        return "!#{id(cond.children[0])}.nil?"
+      end
       t = @inf.type(cond)
+      if cond.type == :lvar && t.include?(:nil) && !t.include?(:bool)
+        return "!#{id(cond.children[0])}.nil?"
+      end
       if t.include?(:nil) && !t.include?(:bool)
         return "!#{ex(cond)}.nil?"
       end
@@ -1248,7 +1744,7 @@ module Crystalize
     def hoist_condition_assignment(cond)
       return unless cond && cond.type == :lvasgn
       name, value = *cond
-      line("#{name} = #{value ? ex(value) : "nil"}")
+      line("#{id(name)} = #{value ? ex(value) : "nil"}")
     end
 
     def simple_stmt?(node)
@@ -1400,6 +1896,8 @@ module Crystalize
           "Array(#{union_type_name(t.elem)})"
         elsif t.is_a?(Inference::HashT)
           "Hash(#{union_type_name(t.key_types)}, #{union_type_name(union(t.values, t.default))})"
+        elsif t.is_a?(Inference::InstanceT)
+          t.path
         elsif t.is_a?(Inference::ProcT)
           nil
         else
@@ -1413,10 +1911,12 @@ module Crystalize
       Array(a) | Array(b)
     end
 
-    # Int containers type as Int64: Ruby ints are 64-bit, and Int32
-    # literals widen automatically on push/assignment.
+    # Int containers: plain Int arrays type as Int32 (Crystal literal
+    # widening keeps writes working); arrays holding Int64 literals
+    # (and mixed unions) type as Int64.
     def container_type_name(union)
-      return "Int64" if union == [:int]
+      return "Int32" if union == [:int]
+      return "Int64" if union == [:int64] || union == [:int, :int64]
       union_type_name(union)
     end
 

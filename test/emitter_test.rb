@@ -90,12 +90,12 @@ class EmitterTest < Minitest::Test
 
   def test_empty_array_with_append_is_typed
     out = convert("arr = []\narr << 1")
-    assert_includes out, "arr = [] of Int64"
+    assert_includes out, "arr = [] of Int32"
   end
 
   def test_hash_with_default_is_typed
     out = convert("counts = Hash.new(0)\ncounts[\"a\"] += 1")
-    assert_includes out, "counts = Hash(String, Int64).new(0)"
+    assert_includes out, "counts = Hash(String, Int32).new(0)"
   end
 
   def test_modifier_if_on_nilable_var
@@ -247,7 +247,7 @@ class EmitterTest < Minitest::Test
 
   def test_int_containers_typed_int64
     out = convert("arr = []\narr << 1")
-    assert_includes out, "arr = [] of Int64"
+    assert_includes out, "arr = [] of Int32"
   end
 
   def test_lazy_becomes_enumerator
@@ -284,7 +284,7 @@ class EmitterTest < Minitest::Test
 
   def test_each_with_object_memo_from_argument
     out = convert("r = [1].each_with_object([]) { |i, acc| acc << i }")
-    assert_includes out, "each_with_object([] of Int64)"
+    assert_includes out, "each_with_object([] of Int32)"
   end
 
   def test_struct_new_becomes_struct_def
@@ -302,7 +302,7 @@ class EmitterTest < Minitest::Test
 
   def test_ivar_empty_array_typed_from_pushes
     out = convert("class S\n  def initialize\n    @items = []\n  end\n\n  def add(x)\n    @items << x\n  end\nend\n\nS.new.add(1)")
-    assert_includes out, "@items = [] of Int64"
+    assert_includes out, "@items = [] of Int32"
   end
 
   def test_require_has_no_parens

@@ -49,7 +49,7 @@ class ProjectTest < Minitest::Test
 
   def test_typed_hash_default_crosses_files
     stats_cr = File.read(File.join(out_dir, "lib", "stats.cr"))
-    assert_includes stats_cr, "Hash(String, Int64).new(0)"
+    assert_includes stats_cr, "Hash(String, Int32).new(0)"
   end
 
   def test_shard_yml_written_and_ruby_required

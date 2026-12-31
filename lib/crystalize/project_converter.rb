@@ -54,7 +54,13 @@ module Crystalize
 
       parsed.each do |rel, ast|
         emitter = Emitter.new(inference, require_map: require_map)
-        crystal = emitter.emit(ast)
+        begin
+          crystal = emitter.emit(ast)
+        rescue UnsupportedError => e
+          @stats.refused << rel
+          @stats.issues.concat(e.issues.map { |i| "#{rel}:#{i}" })
+          next
+        end
         out_path = File.join(@output, rel.sub(/\.rb\z/, ".cr"))
         FileUtils.mkdir_p(File.dirname(out_path))
         header = "# Crystalized from #{rel} by crystalize #{VERSION}\n"
@@ -87,7 +93,7 @@ module Crystalize
 
     # require-node => Crystal require string
     def build_require_map(parsed)
-      map = {}
+      map = {}.compare_by_identity
       parsed.each do |rel, ast|
         from_dir = File.dirname(rel)
         collect_requires(ast) do |node, meth, arg|
@@ -117,12 +123,19 @@ module Crystalize
 
     # Resolves a required feature to a project file (relative path).
     # require_relative resolves against the requiring file's directory;
-    # require resolves against the project root (single-$LOAD_PATH model).
+    # require resolves against the project root, then falls back to a
+    # suffix match anywhere in the tree (gem layouts keep code under
+    # lib/ with lib/ on $LOAD_PATH).
     def resolve_feature(feature, meth, from_dir, parsed)
       base = meth == :require_relative ? File.join(from_dir, feature) : feature
       target = clean_path(base)
       candidates = [target, "#{target}.rb", File.join(target, "index.rb")]
-      candidates.find { |c| parsed.key?(c) }
+      direct = candidates.find { |c| parsed.key?(c) }
+      return direct if direct
+
+      suffix = "#{target}.rb"
+      parsed.keys.select { |k| k == suffix || k.end_with?("/#{suffix}") }
+             .min_by { |k| k.length }
     end
 
     def clean_path(path)
