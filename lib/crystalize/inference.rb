@@ -19,6 +19,8 @@ module Crystalize
     class ProcT < Struct.new(:params, :ret); end
     # A class instance of a known constant path (Diff::LCS::Change).
     class InstanceT < Struct.new(:path); end
+    # An element of a recursive (linked) array: carries the ArrayT.
+    class LinkT < Struct.new(:at); end
 
     attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map, :hash_empty, :hash_defproc, :ivars, :class_super, :ivars_by_class, :masgn_ivar_order
 
@@ -32,6 +34,7 @@ module Crystalize
       @ivars = {} # ivar name => union of assigned types (flat, project-wide)
       @ivars_by_class = Hash.new { |h, k| h[k] = {} } # class name => {ivar => union}
       @masgn_ivar_order = Hash.new { |h, k| h[k] = {} } # class => {ivar => masgn index}
+      @recursive_arrays = {}.compare_by_identity # ArrayT => [pos types from write literal]
       @class_stack = []
       @class_super = {}
       @init_calls = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
@@ -67,8 +70,6 @@ module Crystalize
         @kwargs_methods = {}
         @hash_new = {}.compare_by_identity
         @hash_defproc = {}.compare_by_identity
-        @arr_typed = {}.compare_by_identity
-        @hash_empty = {}.compare_by_identity
         @hash_unknown_read = {}.compare_by_identity
         @proc_info_map = {}.compare_by_identity
         @current_def = nil
@@ -126,6 +127,32 @@ module Crystalize
     # nil-checked) -- it becomes a positional Proc param in Crystal.
     def value_block_method?(method_name)
       @value_block_methods.key?(method_name.to_s)
+    end
+
+    # A recursive array (linked structure stored in nested arrays):
+    # returns the positional element types from the write literal.
+    def recursive_array_elem(at)
+      @recursive_arrays[at]
+    end
+
+    # The written literal references the array's own (recorded) elements.
+    def shares_member?(a, b)
+      a_members = Array(a).select { |t| t.is_a?(ArrayT) }
+      b_members = Array(b).select { |t| t.is_a?(ArrayT) }
+      a_members.any? { |x| b_members.any? { |y| x.equal?(y) } }
+    end
+
+    def elem_has_identity?(elem, target, seen = [])
+      return false if seen.include?(elem.object_id)
+      seen = seen + [elem.object_id]
+      Array(elem).each do |t|
+        return true if t.equal?(target)
+        if t.is_a?(ArrayT)
+          return true if t.equal?(target)
+          return true if elem_has_identity?(t.elem, target, seen)
+        end
+      end
+      false
     end
 
     # True when the given call node has a block attached (block-less
@@ -394,8 +421,9 @@ module Crystalize
       when :array
         node.children.each { |c| walk(c) }
         if node.children.empty?
-          at = ArrayT.new([])
-          @arr_typed[node] = at
+          # Reuse the ArrayT across passes: recursive-structure detection
+          # needs the element types accumulated over iterations.
+          at = (@arr_typed[node] ||= ArrayT.new([]))
           @t[node] = [at]
         else
           @t[node] = [ArrayT.new(union_all(node.children.map { |c| type(c) }))]
@@ -624,6 +652,7 @@ module Crystalize
         ht = rt.find { |x| x.is_a?(HashT) }
         return hash_read_type(node, ht, rest[0]) if ht
         at = rt.find { |x| x.is_a?(ArrayT) }
+        return [LinkT.new(at)] if at && @recursive_arrays.key?(at)
         return at.elem if at
         # String#[int] / String#[int, int] -> String in Ruby
         return [:string] if rt.include?(:string)
@@ -638,6 +667,13 @@ module Crystalize
         if at
           # index writes record element types (vector[i] = v)
           at.elem = union(at.elem, type(rest[-1]))
+          # Recursive structure detection: links[k] = [links[k-1], i, j]
+          # -- the written array's elements reference this very array.
+          vat = type(rest[-1]).find { |x| x.is_a?(ArrayT) }
+          if vat && shares_member?(vat.elem, at.elem)
+            # Positional element types from the write literal.
+            @recursive_arrays[at] = rest[-1].children.map { |c| type(c) }
+          end
           return type(rest[-1])
         end
         [:unknown]

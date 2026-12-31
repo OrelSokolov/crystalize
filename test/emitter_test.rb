@@ -377,7 +377,7 @@ class EmitterTest < Minitest::Test
 
   def test_string_index_compare_becomes_char
     out = convert("word = \"stemming\"\nword[0] == \"y\"")
-    assert_includes out, "word[0] == 'y'"
+    assert_includes out, "word[0, 1] == 'y'"
   end
 
   def test_string_append_becomes_reassignment

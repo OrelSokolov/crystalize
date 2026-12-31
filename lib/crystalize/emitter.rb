@@ -78,6 +78,8 @@ module Crystalize
       @current_block_param = nil
       @guarded_yield = false
       @inline_guarded_yield = false
+      @link_classes = {} # ArrayT => class name (recursive arrays)
+      @link_class_defs = [] # generated class source lines
     end
 
     # True when the output calls into the ruby.cr shard and needs
@@ -88,7 +90,9 @@ module Crystalize
 
     def emit(ast)
       stmts(ast)
-      @lines.empty? ? "" : @lines.join("\n") + "\n"
+      body = @lines.empty? ? "" : @lines.join("\n") + "\n"
+      defs = @link_class_defs.empty? ? "" : @link_class_defs.join("\n") + "\n\n"
+      defs + body
     end
 
     private
@@ -999,6 +1003,13 @@ module Crystalize
       if meth == :[]=
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
+        # Recursive array write: links[k] = [a, b, c] -> Box.new(a, b, c)
+        rat = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) && @inf.recursive_array_elem(t) }
+        if rat && value && value.type == :array
+          cls = link_class_name(rat)
+          line("#{recv_s}[#{ex(key)}] = #{cls}.new(#{value.children.map { |c| ex(c) }.join(", ")})")
+          return
+        end
         # String index assignment: Crystal strings are immutable.
         if string_index_write?(recv, key)
           line("#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]")
@@ -1169,6 +1180,11 @@ module Crystalize
       if meth == :[]=
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
+        rat = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) && @inf.recursive_array_elem(t) }
+        if rat && value && value.type == :array
+          cls = link_class_name(rat)
+          return ["#{recv_s}[#{ex(key)}] = #{cls}.new(#{value.children.map { |c| ex(c) }.join(", ")})", 5]
+        end
         if string_index_write?(recv, key)
           return ["#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]", 5]
         end
@@ -1223,10 +1239,24 @@ module Crystalize
       end
 
       if meth == :[]
+        # Recursive-array element access: link[0] -> .a0
+        lt = @inf.type(recv).find { |t| t.is_a?(Inference::LinkT) }
+        if lt && args.size == 1 && args[0].type == :int
+          idx = args[0].children[0]
+          positions = @inf.recursive_array_elem(lt.at)
+          if positions && idx < positions.size
+            return ["#{ex(recv, 90)}.a#{idx}", 90]
+          end
+        end
         # Ruby Proc#[] on the value-block parameter -> .call
         if recv && recv.type == :lvar &&
            @current_block_param == recv.children[0].to_s
           return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)})", 90]
+        end
+        # Ruby String#[i] -> 1-char String; Crystal's -> Char. Use the
+        # 2-arg slice form to keep strings.
+        if @inf.type(recv).include?(:string) && args.size == 1
+          return ["#{nilsafe_recv_str(recv, :[])}[#{narrowed_ex(args[0])}, 1]", 90]
         end
         recv_s = nilsafe_recv_str(recv, :[])
         key_s = narrowed_args_str(args)
@@ -1365,7 +1395,7 @@ module Crystalize
 
     def build_kernel_call(node, meth, args)
       case meth
-      when :raise
+      when :raise, :fail
         if args.size == 2 && args[0].type == :const
           return ["raise(#{ex(args[0])}.new(#{ex(args[1])}))", 90]
         end
@@ -1453,6 +1483,13 @@ module Crystalize
       left_s = ex(recv, prec)
       left_s = "#{left_s}.not_nil!" if nilable_operand?(recv, meth)
       right_s = ex(arg, right_assoc ? prec : prec + 1)
+      if %i[< > <= >=].include?(meth) && !narrowed?(arg)
+        t = @inf.type(arg)
+        # Ruby crashes on nil comparison operands, so working code never
+        # compares nil: .not_nil! is behaviorally identical.
+        right_s = "#{right_s}.not_nil!" if t.include?(:nil) || t.include?(:unknown)
+      end
+      right_s = "#{right_s}.not_nil!" if @inf.nilable?(arg) && !narrowed?(arg) && %i[+ - * / %].include?(meth)
       # Two int literals whose Ruby result overflows Int32: promote.
       if %i[+ - *].include?(meth) && recv.type == :int && arg.type == :int
         lv = recv.children[0]
@@ -1782,11 +1819,41 @@ module Crystalize
     def emit_array(node)
       if node.children.empty?
         at = @inf.arr_typed[node]
+        if at && @inf.recursive_array_elem(at)
+          return "[] of #{link_class_name(at)}"
+        end
         t = at ? container_type_name(at.elem - [:unknown]) : nil
         raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
         return "[] of #{t}"
       end
       "[#{node.children.map { |c| ex(c) }.join(", ")}]"
+    end
+
+    # A recursive array (Ruby's nested-array linked structures) becomes
+    # a generated box class: Crystal can only reference itself through
+    # a named type. links[k] = [links[k-1], i, j] ->
+    # CrystalizeLink.new(links[k-1], i, j); link[0]/[1]/[2] ->
+    # .a0/.a1/.a2.
+    def link_class_name(at)
+      @link_classes[at] ||= begin
+        idx = @link_classes.size + 1
+        name = idx == 1 ? "CrystalizeLink" : "CrystalizeLink#{idx}"
+        positions = @inf.recursive_array_elem(at)
+        lines = ["class #{name}"]
+        positions.each_with_index do |pt, i|
+          t = pt.any? { |x| x.is_a?(Inference::ArrayT) } ? "#{name}?" : (container_type_name(pt - [:unknown, :nil]) || "Nil")
+          lines << "  property a#{i} : #{t}"
+        end
+        params = positions.each_with_index.map do |pt, i|
+          t = pt.any? { |x| x.is_a?(Inference::ArrayT) } ? "#{name}?" : (container_type_name(pt - [:unknown, :nil]) || "Nil")
+          "@a#{i} : #{t}"
+        end.join(", ")
+        lines << "  def initialize(#{params})"
+        lines << "  end"
+        lines << "end"
+        @link_class_defs << lines.join("\n")
+        name
+      end
     end
 
     def emit_hash(node)
