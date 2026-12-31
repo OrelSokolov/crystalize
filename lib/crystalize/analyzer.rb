@@ -49,6 +49,9 @@ module Crystalize
         if UNSUPPORTED_CALLS.include?(method)
           issue(node, "call to ##{method} (runtime dispatch/reflection is not available in Crystal)")
         end
+        if method == :new && const_path_or_nil(node.children[0]) == "Struct"
+          issue(node, "Struct.new (dynamic struct definition; write a Crystal struct/record instead)")
+        end
       when :block
         call = node.children[0]
         if call.type == :send && call.children[1] == :new &&

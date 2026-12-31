@@ -23,3 +23,5 @@ Levels:
   only via pattern rewrites or macros.
 - 17-20 (level 3+): the stdlib deep dive -- Enumerable, String/Hash
   API, Comparable; renames, arity changes and call-site typing.
+- 21 (level 3): odds and ends -- heredocs, loop modifiers,
+  subjectless case, Integer helpers, String#%, each_with_object.

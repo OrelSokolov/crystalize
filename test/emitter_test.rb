@@ -160,4 +160,37 @@ class EmitterTest < Minitest::Test
     out = convert("def f(x)\n  x / 2\nend\n\nf(10)")
     assert_includes out, "x // 2"
   end
+
+  def test_between_becomes_paired_comparisons
+    out = convert("n.between?(1, 9)")
+    assert_includes out, "n >= 1 && n <= 9"
+  end
+
+  def test_float_floor_returns_integer
+    out = convert("puts 10.0.floor")
+    assert_includes out, "10.0.floor.to_i"
+  end
+
+  def test_integer_floor_untouched
+    out = convert("puts 10.floor")
+    assert_includes out, "10.floor"
+  end
+
+  def test_caseless_case_becomes_if_elsif
+    out = convert("case\nwhen a > 1\n  x\nwhen b > 2\n  y\nelse\n  z\nend")
+    assert_includes out, "if a > 1"
+    assert_includes out, "elsif b > 2"
+  end
+
+  def test_each_with_object_memo_from_argument
+    out = convert("r = [1].each_with_object([]) { |i, acc| acc << i }")
+    assert_includes out, "each_with_object([] of Int32)"
+  end
+
+  def test_struct_new_is_refused
+    err = assert_raises(Crystalize::UnsupportedError) do
+      convert("P = Struct.new(:x)")
+    end
+    assert_match(/Struct\.new/, err.message)
+  end
 end

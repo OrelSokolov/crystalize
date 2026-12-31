@@ -354,6 +354,26 @@ module Crystalize
 
     def emit_case(node, prefix)
       cond, *rest = *node
+      if cond.nil?
+        # Ruby's subjectless case: when-conditions with no comparand.
+        # Crystal has no such form -- emit an if/elsif chain.
+        whens = rest.select { |w| w.type == :when }
+        els = rest.find { |w| w.type != :when }
+        whens.each_with_index do |w, i|
+          conds = w.children[0...-1].map { |c| ex(c) }.join(" || ")
+          keyword = i.zero? ? "if" : "elsif"
+          line("#{prefix}#{keyword} #{conds}") if i.zero?
+          line("#{keyword} #{conds}") unless i.zero?
+          indent { stmts(w.children[-1]) }
+          prefix = ""
+        end
+        if els
+          line("else")
+          indent { stmts(els) }
+        end
+        line("end")
+        return
+      end
       line("#{prefix}case #{ex(cond)}")
       els = nil
       rest.each do |w|
@@ -535,6 +555,17 @@ module Crystalize
       # Array#drop(n) -> slice from n to the end.
       if meth == :drop && args.size == 1 && args[0].type == :int
         return ["#{recv_s}[#{args[0].children[0]}..-1]", 90]
+      end
+
+      # Comparable#between?(min, max) does not exist in Crystal.
+      if meth == :between? && args.size == 2
+        return ["#{recv_s} >= #{ex(args[0])} && #{recv_s} <= #{ex(args[1])}", 20]
+      end
+
+      # Float#floor/ceil/round return Integer in Ruby, Float in Crystal.
+      if %i[floor ceil round].include?(meth) && args.empty? &&
+         @inf.type(recv).include?(:float)
+        return ["#{recv_s}.#{name}.to_i", 90]
       end
 
       # center/ljust/rjust take a Char in Crystal, not a String.

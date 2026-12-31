@@ -340,20 +340,25 @@ module Crystalize
       param_unions = proc_literal ? proc_param_unions(@pending_proc_name, args_node) : nil
 
       push_scope
-      args_node.children.each_with_index do |a, i|
-        name = a.children[0].to_s
-        if param_unions && !param_unions[i].empty?
-          scope_set(name, param_unions[i])
-        elsif ht
-          scope_set(name, i.zero? ? hash_key_type(ht) : ht.values)
-        elsif at
-          scope_set(name, at.elem)
-        elsif recv && range_node?(recv)
-          scope_set(name, range_elem_type(recv))
-        elsif recv && %i[int float].include?(recv.type)
-          scope_set(name, [recv.type])
-        else
-          scope_set(name, [:unknown])
+      special = special_block_params(call, args_node, rt, recv)
+      if special
+        special.each { |name, t| scope_set(name, t) }
+      else
+        args_node.children.each_with_index do |a, i|
+          name = a.children[0].to_s
+          if param_unions && !param_unions[i].empty?
+            scope_set(name, param_unions[i])
+          elsif ht
+            scope_set(name, i.zero? ? hash_key_type(ht) : ht.values)
+          elsif at
+            scope_set(name, at.elem)
+          elsif recv && range_node?(recv)
+            scope_set(name, range_elem_type(recv))
+          elsif recv && %i[int float].include?(recv.type)
+            scope_set(name, [recv.type])
+          else
+            scope_set(name, [:unknown])
+          end
         end
       end
       walk(body)
@@ -365,6 +370,30 @@ module Crystalize
         @t[node] = [pt]
       else
         @t[node] = body ? type(body) : [:nil]
+      end
+    end
+
+    # Block parameter typing for methods whose block signature differs from
+    # "element of receiver": each_with_object, each_with_index.
+    def special_block_params(call, args_node, rt, recv)
+      return nil unless call.type == :send
+      meth = call.children[1]
+      names = args_node.children.map { |a| a.children[0].to_s }
+      if meth == :each_with_object && call.children.size == 3 && names.size == 2
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        elem = at ? at.elem : [:unknown]
+        memo_t = type(call.children[2])
+        [[names[0], elem], [names[1], memo_t]]
+      elsif meth == :each_with_index && names.size == 2
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        if at
+          elem = at.elem
+        elsif recv && %i[int float].include?(recv.type)
+          elem = [recv.type]
+        else
+          elem = [:unknown]
+        end
+        [[names[0], elem], [names[1], [:int]]]
       end
     end
 
