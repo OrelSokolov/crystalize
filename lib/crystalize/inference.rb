@@ -24,6 +24,78 @@ module Crystalize
 
     attr_reader :hash_new, :arr_typed, :hash_unknown_read, :proc_info_map, :hash_empty, :hash_defproc, :ivars, :class_super, :ivars_by_class, :masgn_ivar_order
 
+    # A "tuple" method: every return expression is a same-arity (>= 2)
+    # array literal and every call site destructures it via `a, b = m()`.
+    # Its return array literals emit as Crystal tuple literals {a, b} so
+    # each masgn target gets the positional type instead of the union.
+    def tuple_array?(node)
+      @tuple_arrays.key?(node)
+    end
+
+    # Arity of a tuple-returning method (nil when not one).
+    def tuple_arity(method_name)
+      @tuple_defs[method_name.to_s]
+    end
+
+    # Types asserted by an `@x.is_a?(K)` raise-guard for the ivar a
+    # splat initialize assigns at the given parameter index (nil when
+    # no guard narrows it).
+    def masgn_ivar_param_guard(class_name, index)
+      ivar = @masgn_ivar_order.fetch(class_name, {}).key(index)
+      guard = ivar && @ivar_guards[ivar]
+      return nil unless guard
+      real = guard - %i[unknown]
+      real.empty? ? nil : real
+    end
+
+    # The `expr.is_a?(K)` node mirrored by `v = expr.is_a?(K)`: inlining
+    # it into conditions lets Crystal narrow the branches.
+    def is_a_predicate(var_name)
+      @is_a_preds[var_name.to_s]
+    end
+
+    # The mirrored predicate for an if/ternary condition lvar node.
+    def cond_pred(cond_node)
+      @cond_preds[cond_node]
+    end
+
+    # True when the ArrayT was declared as an empty literal `[]` (the
+    # `[] of T` annotation matches the inference's elem union, so a
+    # nil element really is nilable in Crystal). Map/times-generated
+    # arrays keep Crystal's own type and must not be nil-filled.
+    def empty_declared?(at)
+      @arr_typed.values.any? { |x| x.equal?(at) }
+    end
+
+    # The def a method call on an instance of `path` resolves to:
+    # the owner class's own def, else its ancestors' (name collisions
+    # across namespaces are a known limitation).
+    def def_for_instance(path, meth)
+      c = path.split("::").last
+      seen = []
+      while c && !seen.include?(c)
+        seen << c
+        d = @defs_by_class[c][meth.to_s]
+        return d if d
+        c = @class_super[c]
+      end
+      nil
+    end
+
+    # True when more than one class pushes into the ivar's ArrayT: the
+    # superclass-element union is then legitimate (a subclass shares
+    # the ivar), not a collapse candidate.
+    def arr_multi_pusher?(at)
+      (@arr_pushers[at] || []).uniq.size > 1
+    end
+
+    # True when a push delivered an exact single instance (a real X,
+    # not a def-return union): the elem's superclass members are real
+    # too, so collapsing to the derived class would be wrong.
+    def arr_exact_instance_push?(at)
+      @arr_exact_inst.key?(at)
+    end
+
     # Accepts one AST or a list (project mode: all files share one
     # inference run, so call sites in one file refine parameters in
     # another).
@@ -52,6 +124,18 @@ module Crystalize
       @dispatch_classes = [] # full paths: X.new rescue X pattern unions
       @alias_renames = {} # new method name => old method name
       @pending_proc_name = nil
+      @masgn_rhs = {}.compare_by_identity # send node => masgn target count
+      @send_sites = Hash.new { |h, k| h[k] = [] } # method name => [send nodes]
+      @tuple_arrays = {}.compare_by_identity # array node => true (emit as tuple)
+      @tuple_defs = {} # method name => tuple arity
+      @tuple_pos = {} # method name => per-position return types
+      @const_class_types = {} # const name => types for `K = <literal>.class`
+      @ivar_guards = {} # ivar name => union from is_a? guards
+      @is_a_preds = {} # walk-time: current def's `v = expr.is_a?(K)` mirrors
+      @cond_preds = {}.compare_by_identity # cond lvar node => mirrored pred node
+      @arr_pushers = {}.compare_by_identity # ivar ArrayT => [pushing class names]
+      @arr_exact_inst = {}.compare_by_identity # ivar ArrayT => true (an exact single-InstanceT push)
+      @defs_by_class = Hash.new { |h, k| h[k] = {} } # class name => {method => def node}
       @hash_new = {}.compare_by_identity
       @hash_defproc = {}.compare_by_identity # Hash.new { |h, k| ... } blocks
       @arr_typed = {}.compare_by_identity
@@ -203,6 +287,35 @@ module Crystalize
       return unless node.is_a?(Parser::AST::Node)
 
       # alias_method(:new_name, :old_name) pairs (for call rewriting).
+      if node.type == :masgn
+        rhs = node.children[1]
+        if rhs && rhs.type == :array && rhs.children.size == 1 &&
+           rhs.children[0].type == :splat
+          rhs = rhs.children[0].children[0]
+        end
+        if rhs && rhs.type == :send
+          @masgn_rhs[rhs] = node.children[0].children.size
+        end
+      end
+
+      # `IntClass = 1.class`: a class-object constant used in is_a?
+      # guards; its literal gives the guarded types.
+      if node.type == :casgn && node.children[0].nil?
+        value = node.children[2]
+        if value && value.type == :send && value.children[1] == :class &&
+           value.children[0] && %i[int float str true false sym].include?(value.children[0].type)
+          base = case value.children[0].type
+                 when :int then [:int, :int64]
+                 when :float then [:float]
+                 when :str then [:string]
+                 when :true, :false then [:bool]
+                 else [:symbol]
+                 end
+          @const_class_types[node.children[1].to_s] = base
+        end
+      end
+
+      # alias_method(:new_name, :old_name) pairs (for call rewriting).
       if node.type == :send && node.children[0].nil? &&
          node.children[1] == :alias_method && node.children.size == 4 &&
          node.children[2].is_a?(Parser::AST::Node) && node.children[2].type == :sym &&
@@ -218,6 +331,7 @@ module Crystalize
         @defs[node.children[1].to_s] ||= node
       elsif node.type == :send
         recv, meth, *args = node.children
+        @send_sites[meth.to_s] << node
         if meth == :call && recv && recv.type == :lvar
           unions = args.map { |a| literal_type(a) }
           @proc_calls[recv.children[0].to_s] << unions
@@ -276,7 +390,13 @@ module Crystalize
         walk(value)
         @pending_proc_name = nil
         assigned = value ? type(value) : [:unknown]
-        # An empty-array reassignment (`@hunk = []` after pushes, or
+        # `v = x.is_a?(String)` mirrors the predicate: conditions on v
+        # can re-test x.is_a?(String) inline so Crystal narrows.
+        if value && value.type == :send && value.children[1] == :is_a?
+          @is_a_preds[name.to_s] = value
+        else
+          @is_a_preds.delete(name.to_s)
+        end        # An empty-array reassignment (`@hunk = []` after pushes, or
         # `x = []` for a var that already holds an array) keeps the
         # element type the variable already has.
         if value && value.type == :array && value.children.empty?
@@ -306,32 +426,60 @@ module Crystalize
         walk(rhs)
         rhs = rhs.children[0] if rhs && rhs.type == :array && rhs.children.size == 1 && rhs.children[0].type == :splat
         values = rhs.type == :array ? rhs.children : [rhs]
-        lhs.children.zip(values).each_with_index do |(target, value), index|
-          vt = value ? type(value) : [:unknown]
-          # ivasgn targets inside masgn never reach the :ivasgn case:
-          # record them here too.
-          if target.type == :ivasgn
-            iname = target.children[0].to_s
-            @ivars[iname] = union(@ivars[iname] || [], vt)
-            cname = @class_stack.last
-            @ivars_by_class[cname][iname] = union(@ivars_by_class[cname][iname] || [], vt) if cname
-            @masgn_ivar_order[cname][iname] = index if cname
+        if rhs && rhs.type == :splat && (cname = @class_stack.last) &&
+           lhs.children.all? { |t| t.type == :ivasgn }
+          # `@a, @b, @c = *args` inside a splat initialize: each target
+          # types from the class's call-site evidence at its index,
+          # falling back to its is_a? guards.
+          lhs.children.each_with_index do |target, index|
+            ev = @init_calls[cname][index]
+            guard = @ivar_guards[target.children[0].to_s]
+            vt = (Array(ev) | Array(guard)) - %i[unknown]
+            vt = [:unknown] if vt.empty?
+            record_masgn_assign(target, vt, index)
+            scope_set(target.children[0].to_s, vt)
           end
-          scope_set(target.children[0].to_s, vt)
+          @t[node] = [:unknown]
+        elsif rhs && rhs.type == :send && @tuple_defs[rhs.children[1].to_s] == lhs.children.size
+          # Tuple-returning call: each target gets its own positional
+          # type instead of the merged return union.
+          pos = @tuple_pos[rhs.children[1].to_s] || []
+          lhs.children.each_with_index do |target, index|
+            vt = pos[index] || [:unknown]
+            record_masgn_assign(target, vt, index)
+            scope_set(target.children[0].to_s, vt)
+          end
+          @t[node] = union_all(pos)
+        else
+          lhs.children.zip(values).each_with_index do |(target, value), index|
+            vt = value ? type(value) : [:unknown]
+            record_masgn_assign(target, vt, index)
+            scope_set(target.children[0].to_s, vt)
+          end
+          @t[node] = values.empty? ? [:unknown] : union_all(values.map { |v| v ? type(v) : [:unknown] })
         end
-        @t[node] = values.empty? ? [:unknown] : union_all(values.map { |v| v ? type(v) : [:unknown] })
       when :ivasgn
         name = node.children[0].to_s
         walk(node.children[1])
         assigned = node.children[1] ? type(node.children[1]) : [:nil]
         # Same as locals: an empty-array reassignment keeps the
-        # element type the ivar already accumulated.
+        # element type the ivar already accumulated. The lookup walks
+        # the class chain (subclasses share inherited ivars), and the
+        # found ArrayT is REUSED, not copied, so pushes accumulate in
+        # one place and every `[] of` site sees the same elements.
         if node.children[1] && node.children[1].type == :array && node.children[1].children.empty?
-          existing = (@ivars[name] || []).find { |x| x.is_a?(ArrayT) }
+          cname = @class_stack.last
+          existing = nil
+          c = cname
+          while c && !existing
+            list = @ivars_by_class[c][name]
+            existing = list.find { |x| x.is_a?(ArrayT) } if list
+            c = @class_super[c]
+          end
+          existing ||= (@ivars[name] || []).find { |x| x.is_a?(ArrayT) } unless cname
           if existing
-            at = ArrayT.new(existing.elem.dup)
-            @arr_typed[node.children[1]] = at
-            assigned = [at]
+            @arr_typed[node.children[1]] = existing
+            assigned = [existing]
           end
         end
         @ivars[name] = union(@ivars[name] || [], assigned)
@@ -361,11 +509,14 @@ module Crystalize
           end
         end
         # Walk-time call evidence: typed arguments refine the callee's
-        # parameters in the next inference pass.
+        # parameters in the next inference pass. Unions carrying
+        # :unknown (e.g. a `yield` reassignment) still contribute
+        # their known members.
         if @defs.key?(meth.to_s) && rest.any?
           arg_types = rest.map do |a|
             t = type(a)
-            t.include?(:unknown) ? nil : t
+            real = t - %i[unknown]
+            real.empty? ? nil : real
           end
           @call_evidence[meth.to_s] << arg_types
         end
@@ -380,6 +531,8 @@ module Crystalize
         @t[node] = [:unknown]
       when :if
         cond, t, f = node.children
+        record_cond_pred(cond)
+        record_guard(cond, t, f)
         walk(cond)
         walk(t)
         walk(f)
@@ -547,6 +700,9 @@ module Crystalize
       cname = @class_stack.last
       if cname
         @methods_owners[mname] << cname unless @methods_owners[mname].include?(cname)
+        # Per-class def map: instance-call resolution follows the
+        # owner chain (subclasses override with different shapes).
+        @defs_by_class[cname][mname] = node
       end
       @kwargs_methods[mname] = true if has_kw_args?(args_node)
       build_kwargs_info(node, mname, args_node)
@@ -575,13 +731,17 @@ module Crystalize
       seed_args(args_node, mname)
       prev_def = @current_def
       prev_returns = @returns
+      prev_preds = @is_a_preds
       @current_def = node
       @returns = []
+      @is_a_preds = {}
       walk(body)
       @t[node] = union_all(@returns + [body ? type(body) : [:nil]])
       @current_def = prev_def
       @returns = prev_returns
+      @is_a_preds = prev_preds
       pop_scope
+      mark_tuple_def(node, mname)
     end
 
     def seed_args(args_node, mname = nil)
@@ -752,8 +912,14 @@ module Crystalize
         ht = rt.find { |x| x.is_a?(HashT) }
         return hash_read_type(node, ht, rest[0]) if ht
         at = rt.find { |x| x.is_a?(ArrayT) }
-        return [LinkT.new(at)] if at && @recursive_arrays.key?(at)
-        return at.elem if at
+        if at
+          # Mixed String-or-Array receivers (polymorphic sequences):
+          # reads may come from the String side (1-char strings in
+          # Ruby) and from past-the-end indexes (nil in Ruby).
+          return union(at.elem, [:string, :nil]) if rt.include?(:string)
+          return [LinkT.new(at)] if @recursive_arrays.key?(at)
+          return at.elem
+        end
         # String#[int] / String#[int, int] -> String in Ruby
         return [:string] if rt.include?(:string)
         [:unknown]
@@ -778,9 +944,31 @@ module Crystalize
         end
         [:unknown]
       when :<<
-        at = rt.find { |x| x.is_a?(ArrayT) }
+        # Ivar receivers resolve their ArrayT through the class chain
+        # (the flat @ivars union would accumulate into another,
+        # unrelated class's same-named ivar). Track which classes push:
+        # a shared ivar (subclass pushes too) keeps its legitimate
+        # superclass-element union.
+        at = nil
+        if recv && recv.type == :ivar
+          iname = recv.children[0].to_s
+          c = @class_stack.last
+          while c && !at
+            list = @ivars_by_class[c][iname]
+            at = list.find { |x| x.is_a?(ArrayT) } if list
+            c = @class_super[c]
+          end
+          if at
+            (@arr_pushers[at] ||= []) << @class_stack.last if @class_stack.last
+          end
+        end
+        at ||= rt.find { |x| x.is_a?(ArrayT) }
         if at
-          at.elem = union(at.elem, type(rest[0]))
+          vt = type(rest[0])
+          # An exact single-instance push (a real X flowed in, not a
+          # def-return union): blocks the subclass collapse.
+          @arr_exact_inst[at] = true if vt.size == 1 && vt.first.is_a?(InstanceT)
+          at.elem = union(at.elem, vt)
           return [at]
         end
         [:unknown]
@@ -795,7 +983,15 @@ module Crystalize
           record_init_call(recv.children[1].to_s, rest)
           return [InstanceT.new(const_path(recv))]
         end
+        # `x.class.new` on a known union: an empty instance of each
+        # member (String -> String, Array(T) -> Array(T)).
+        rt = type(recv)
+        return rt if rt.any? { |t| t.is_a?(String) || t.is_a?(ArrayT) || t.is_a?(InstanceT) }
         [:unknown]
+      when :class
+        # x.class: each union member maps to its own class object; the
+        # `.new`/`<<` reasoning above treats it as the member itself.
+        type(recv)
       when :inspect, :to_s, :upcase, :downcase, :capitalize, :reverse,
            :strip, :chomp, :join, :gsub, :sub
         [:string]
@@ -824,6 +1020,20 @@ module Crystalize
            :include?, :start_with?, :end_with?, :starts_with?, :ends_with?
         [:bool]
       else
+        # Instance receivers resolve through the owner class chain:
+        # `event.to_a` types as the def that event's class (or its
+        # ancestor) defines -- overrides win over the first-seen def.
+        inst = rt.find { |x| x.is_a?(InstanceT) }
+        if inst && (d = def_for_instance(inst.path, meth))
+          nxt = @t[d] || @def_ret_cache[d]
+          return nxt if nxt && (nxt - [:unknown]).any?
+        end
+        # Const-receiver module/class calls resolve like bare calls:
+        # `Diff::LCS::Change.from_a(arr)` types as the def's return.
+        if recv && recv.type == :const && (d = @defs[meth.to_s])
+          nxt = @t[d] || @def_ret_cache[d]
+          return nxt if nxt && (nxt - [:unknown]).any?
+        end
         if binary_arith?(meth, rest)
           arithmetic_type(meth, type(recv), rest[0] ? type(rest[0]) : [])
         else
@@ -1050,6 +1260,147 @@ module Crystalize
         call.children[0].children[0].nil? &&
         call.children[0].children[1] == :Hash &&
         call.children.size == 2
+    end
+
+    def record_masgn_assign(target, vt, index)
+      # ivasgn targets inside masgn never reach the :ivasgn case:
+      # record them here.
+      return unless target.type == :ivasgn
+      iname = target.children[0].to_s
+      @ivars[iname] = union(@ivars[iname] || [], vt)
+      cname = @class_stack.last
+      @ivars_by_class[cname][iname] = union(@ivars_by_class[cname][iname] || [], vt) if cname
+      @masgn_ivar_order[cname][iname] = index if cname
+    end
+
+    # `if v ...` where `v = x.is_a?(K)`: record the mirrored predicate
+    # on the condition's lvar node so the emitter can inline the
+    # re-test and Crystal narrows the branches.
+    def record_cond_pred(cond)
+      c = cond
+      c = c.children[0] if c && c.type == :send && c.children[1] == :! &&
+                           c.children[0].is_a?(Parser::AST::Node)
+      return unless c && c.type == :lvar
+      pred = @is_a_preds[c.children[0].to_s]
+      @cond_preds[c] = pred if pred
+    end
+
+    # `fail/raise ... unless @x.is_a?(K)`: execution continues only when
+    # the guard holds, so @x carries K's types. Feeds the splat-param
+    # annotations of `def initialize(*args)` masgns.
+    def record_guard(cond, then_body, else_body)
+      return unless cond && cond.type == :send && cond.children[1] == :is_a? &&
+                    cond.children[0] && cond.children[0].type == :ivar &&
+                    cond.children[2] && cond.children[2].type == :const &&
+                    then_body.nil? && raising_send?(else_body)
+      iname = cond.children[0].children[0].to_s
+      types = guard_const_types(cond.children[2])
+      @ivar_guards[iname] = union(@ivar_guards[iname] || [], types) if types.any?
+    end
+
+    def raising_send?(node)
+      node.is_a?(Parser::AST::Node) && node.type == :send && node.children[0].nil? &&
+        %i[fail raise].include?(node.children[1])
+    end
+
+    def guard_const_types(const_node)
+      path = const_path(const_node)
+      return [] unless path
+      return @const_class_types[path] if @const_class_types.key?(path)
+      case path
+      when "Integer" then [:int, :int64]
+      when "Float", "Numeric" then [:int, :int64, :float]
+      when "String" then [:string]
+      when "Symbol" then [:symbol]
+      when "TrueClass", "FalseClass" then [:bool]
+      when "NilClass" then [:nil]
+      else
+        [InstanceT.new(path)]
+      end
+    end
+
+    # ---- tuple-return detection ----
+
+    # Mark the defs whose returns are all same-arity array literals that
+    # every call site destructures: their return arrays become tuple
+    # literals so masgn targets get positional types. Called at the end
+    # of each pass's walk_def (marks converge like @def_ret_cache).
+    def mark_tuple_def(dnode, mname)
+      # Aliased names have call sites we cannot see here.
+      return if @alias_renames.values.include?(mname.to_sym)
+      rets = def_return_exprs(dnode)
+      return if rets.empty? || rets.include?(nil)
+      return unless rets.all? do |r|
+        r.type == :array && r.children.size >= 2 &&
+          r.children.none? { |c| c.type == :splat }
+      end
+      arity = rets.first.children.size
+      return unless rets.all? { |r| r.children.size == arity }
+      sites = @send_sites[mname]
+      return if sites.empty?
+      return unless sites.all? { |s| @masgn_rhs[s] == arity }
+      rets.each { |r| @tuple_arrays[r] = true }
+      @tuple_defs[mname] = arity
+      @tuple_pos[mname] = (0...arity).map do |i|
+        union_all(rets.map { |r| type(r.children[i]) })
+      end
+    end
+
+    # Value expressions of a def: explicit `return` values plus the
+    # trailing expression(s) through control flow.
+    def def_return_exprs(dnode)
+      body = dnode.type == :def ? dnode.children[2] : dnode.children[3]
+      exprs = []
+      collect_return_values(body, exprs)
+      tail_exprs(body).each { |t| exprs << t }
+      exprs
+    end
+
+    def collect_return_values(node, out)
+      return unless node.is_a?(Parser::AST::Node)
+      out << node.children[0] if node.type == :return
+      node.children.each { |c| collect_return_values(c, out) }
+    end
+
+    # Trailing value expression(s): begin -> last child, if -> both
+    # branches, case -> branch bodies, rescue -> body + handlers. Loops
+    # evaluate to nil; a missing branch is nil.
+    def tail_exprs(node)
+      return [nil] unless node.is_a?(Parser::AST::Node)
+      case node.type
+      when :return
+        [node.children[0]]
+      when :begin, :kwbegin
+        node.children.empty? ? [nil] : tail_exprs(node.children.last)
+      when :if
+        tail_exprs(node.children[1]) + tail_exprs(node.children[2])
+      when :case
+        out = []
+        node.children.drop(1).each do |w|
+          next unless w
+          if w.type == :when
+            out.concat(tail_exprs(w.children.last)) if w.children.last
+          else
+            out.concat(tail_exprs(w))
+          end
+        end
+        out
+      when :rescue
+        parts = node.children.dup
+        ensure_node = parts.last && parts.last.type == :ensure ? parts.pop : nil
+        out = tail_exprs(parts[0])
+        parts.drop(1).each { |r| out.concat(tail_exprs(r)) }
+        out.concat(tail_exprs(ensure_node.children[0])) if ensure_node
+        out
+      when :resbody
+        tail_exprs(node.children[2])
+      when :ensure
+        tail_exprs(node.children[0])
+      when :while, :until, :while_post, :until_post, :for
+        [nil]
+      else
+        [node]
+      end
     end
 
     # ---- kwargs call-site key recording ----

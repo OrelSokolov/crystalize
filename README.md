@@ -56,14 +56,17 @@ The per-file converter works end to end. Every example in `examples/`
 converts and, when run with `crystal run`, prints exactly the same
 stdout as the Ruby original (`bundle exec rake ladder`):
 
-- 01-24: all convert, run and match stdout.
+- 01-26: all convert, run and match stdout.
 - 16 (dynamic Ruby): refused with line-numbered diagnostics.
 
-Validated on a real gem: the pure-Ruby `text` gem converts as a whole
+Validated on real gems: the pure-Ruby `text` gem converts as a whole
 project (`crystalize lib-dir out-dir`) and its Levenshtein, Soundex,
 Metaphone, WhiteSimilarity and PorterStemming modules run with
 byte-identical output, including UTF-8 inputs, regex interpolation
-with constants and mutable-string idioms. RSpec syntax also converts
+with constants and mutable-string idioms. The `diff-lcs` gem converts
+the same way: its `diff`/`sdiff`/`LCS`/`patch` driver (string and array
+sequences, nested patchsets, callback polymorphism) runs with
+byte-identical output. RSpec syntax also converts
 onto Crystal's spec DSL (`expect(x).to eq(y)` -> `x.should eq(y)`);
 `let`/`subject` are refused with a clear message. Fixture
 `examples/23_ruby_shard.rb` covers the ruby.cr surface: Time/Date
@@ -76,6 +79,22 @@ Implemented so far:
 - Basic type inference: literal/local-variable tracking, call-site
   evidence for `initialize` params and proc params, hash/array
   element typing, `nil`/union detection.
+- Tuple returns: methods whose returns are fixed-arity array literals
+  that every call site destructures emit Crystal tuple literals, so
+  `a, b = m()` gives each target its positional type instead of the
+  merged union.
+- Flow evidence: `fail/raise unless @x.is_a?(K)` guards type splat
+  `def initialize(*args)` parameters; `v = x.is_a?(K)` predicates are
+  inlined into conditions so Crystal narrows the branches (including
+  the same-kind-sequences retarget).
+- Per-class ivar array typing (subclass-shared ivars keep their
+  legitimate unions), instance-method resolution through the owner
+  class chain, guard-aware splat casts for `X.new(*arr)`.
+- Ruby runtime semantics that Crystal rejects: `[]=` auto-extends
+  nilable arrays past their end (and recursive link arrays grow the
+  same way), out-of-bounds reads of polymorphic sequences return nil
+  (`[]?`), and String-or-Array `<<` dispatches through the shard
+  (`Ruby.shovel`).
 - Type-driven rewrites: integer `/` -> `//`, `[] of T` for empty
   arrays, `Hash(K, V).new` for default hashes, `.not_nil!` for nilable
   uses, `.as(T)` for union arithmetic, `[]?` for missing hash keys.

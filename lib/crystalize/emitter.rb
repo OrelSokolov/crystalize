@@ -17,7 +17,7 @@ module Crystalize
       :"=~" => [40, false]
     }.freeze
 
-    NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash].freeze
+    NIL_SAFE_METHODS = %i[inspect to_s nil? class is_a? == != === hash respond_to? responds_to?].freeze
     NILABLE_OPERATORS = %i[+ - * / % ** << >> < > <= >=].freeze
     # Semantic differences are delegated to the ruby.cr shard
     # (github.com/OrelSokolov/ruby.cr). Ruby::V2 = pre-3.4 semantics,
@@ -27,7 +27,10 @@ module Crystalize
     # Ruby identifiers that collide with Crystal-only keywords.
     # Untyped splat-rewrite params: Ruby values are dynamic; a wide
     # union keeps Crystal inference working.
-    FALLBACK_PARAM_TYPE = "Int32 | Int64 | String | Bool | Nil"
+    # Unknown-param annotation: the common Ruby scalar universe. Char
+    # is included because Crystal's String#[i] yields Char where Ruby's
+    # yields a 1-char String (see container_type_name).
+    FALLBACK_PARAM_TYPE = "Int32 | Int64 | String | Char | Bool | Nil"
 
     CRYSTAL_KEYWORDS = %w[enum union lib annotation spawn abstract select pointer typeof sizeof
                            instance_sizeof offsetof out self_].freeze
@@ -266,6 +269,12 @@ module Crystalize
         targets.each_with_index { |t, i| line("#{t} = __arg#{i}") if i < arity }
         return
       end
+      # `a, b = tuple_method()`: Crystal destructures tuple returns
+      # positionally, so each target keeps its own type.
+      if rhs && rhs.type == :send && @inf.tuple_arity(rhs.children[1]) == targets.size
+        line("#{targets.join(", ")} = #{ex(rhs)}")
+        return
+      end
       if rhs && rhs.type == :splat
         # a, b = *args: the splat is already an array.
         tmp = "__masgn_src"
@@ -424,9 +433,10 @@ module Crystalize
         if arity && arity > 0
           @splat_params[node.children[1].children[0].children[0].to_s] = arity
           params = (0...arity).map do |i|
-            ev = @inf.init_param_evidence(@class_stack.last, i)
-            t = ev && !ev.empty? && (ev - %i[unknown]).any? ? union_type_name(ev - [:unknown]) : nil
+            real = splat_param_union(@class_stack.last, i)
+            t = real.any? ? union_type_name(real) : nil
             t = "String | Char" if t == "String"
+            t = "String | Char | Nil" if t == "String | Nil"
             t ? "__arg#{i} : #{t}" : "__arg#{i} : #{FALLBACK_PARAM_TYPE}"
           end
           line("#{visibility_prefix}def initialize(#{params.join(", ")})")
@@ -517,8 +527,8 @@ module Crystalize
         chain.each do |klass|
           idx = @inf.masgn_ivar_order.fetch(klass, {})[ivar]
           next unless idx
-          ev = @inf.init_param_evidence(klass, idx)
-          t = ev && !ev.empty? ? union_type_name(ev) : nil
+          real = splat_param_union(klass, idx)
+          t = real.any? ? union_type_name(real) : nil
           break if t
         end
         # The parent's index with the child's (richer) evidence.
@@ -530,8 +540,36 @@ module Crystalize
           end
         end
         t ||= union_type_name(@inf.ivars[ivar]) || "Nil"
-        line("#{ivar} = nil.as(#{t} | Nil)")
+        # A guard-asserted (non-nil) annotation: the subclass skips the
+        # parent's masgn, and Ruby `undef`s the getter on it anyway, so
+        # fabricate the annotation's zero value instead of nil.
+        zero = t.include?("Nil") ? nil : zero_value_str(t)
+        if zero
+          line("#{ivar} = #{zero}.as(#{t})")
+        else
+          line("#{ivar} = nil.as(#{t} | Nil)")
+        end
       end
+    end
+
+    # Splat-parameter annotation types for `def initialize(*args)` of
+    # klass: literal call-site evidence, falling back to the ivar's
+    # `fail unless @x.is_a?(K)` guards.
+    def splat_param_union(klass, idx)
+      ev = @inf.init_param_evidence(klass, idx)
+      real = ev ? (ev - %i[unknown]) : []
+      guard = @inf.masgn_ivar_param_guard(klass, idx)
+      real = guard if real.empty? && guard
+      real
+    end
+
+    # A fabricable zero value for a guard annotation.
+    def zero_value_str(type_name)
+      return "0" if type_name =~ /\bInt(?:8|16|32|64|128)\b/ && !type_name.include?("String")
+      return "\"\"" if type_name.include?("String") || type_name.include?("Char")
+      return "false" if type_name.include?("Bool")
+      return "0.0" if type_name.include?("Float")
+      nil
     end
 
     def ivars_assigned_in(body)
@@ -828,12 +866,16 @@ module Crystalize
     def emit_if(node)
       cond, t, f = *node
       # `stmt if block_given?` inside a traverse method: the yield
-      # becomes a guarded __block call.
+      # becomes a guarded __block call. The statement (often an
+      # assignment wrapping the yield) runs only when the block is
+      # given -- Ruby skips the whole assignment without one.
       if f.nil? && cond && cond.type == :send && cond.children[0].nil? &&
          cond.children[1] == :block_given? && contains_yield?(t)
         outer = @inline_guarded_yield
         @inline_guarded_yield = true
-        stmt(t)
+        line("if !__block.nil?")
+        indent { stmt(t) }
+        line("end")
         @inline_guarded_yield = outer
         return
       end
@@ -870,7 +912,7 @@ module Crystalize
           @narrowed.push(cond.children[0].to_s)
         end
         body_s = inline_stmt(t)
-        cond_s = negated ? cond_expr(unwrap_negation(cond)) : cond_expr(cond)
+        cond_s = negated ? cond_expr(unwrap_negation(cond), nil, t) : cond_expr(cond, t, nil)
         kw = negated ? "unless" : "if"
         line("#{body_s} #{kw} #{cond_s}")
         @narrowed.pop(@narrowed.size - narrowed_before)
@@ -890,12 +932,12 @@ module Crystalize
          @current_block_param == cond.children[0].to_s
         @block_branch_cast = ex(f)
       end
-      line("#{prefix}if #{cond_expr(cond)}")
+      line("#{prefix}if #{cond_expr(cond, t, f)}")
       indent { stmts(t) }
       while f
         if f.type == :if
           c2, t2, f2 = *f
-          line("elsif #{cond_expr(c2)}")
+          line("elsif #{cond_expr(c2, t2, f2)}")
           indent { stmts(t2) }
           f = f2
         else
@@ -1080,9 +1122,13 @@ module Crystalize
         @visibility = (meth == :public ? nil : meth.to_s)
         return
       end
-      if recv.nil? && meth == :puts && args.size == 1 && array_typed?(args[0])
+      if recv.nil? && meth == :puts && args.size == 1 &&
+         (t = @inf.type(args[0])).any? { |x| x.is_a?(Inference::ArrayT) } &&
+         t.all? { |x| x.is_a?(Inference::ArrayT) || x == :unknown }
         # Ruby's puts prints an array element by element; Crystal prints the
-        # whole array. Rewrite as an explicit each loop.
+        # whole array. Rewrite as an explicit each loop. Mixed unions
+        # (String-or-Array returns) keep plain puts: .each would not
+        # type-check on the scalar members.
         line("#{ex(args[0], 90)}.each do |line|")
         indent { line("puts(line)") }
         line("end")
@@ -1095,11 +1141,28 @@ module Crystalize
       if meth == :[]=
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
-        # Recursive array write: links[k] = [a, b, c] -> Box.new(a, b, c)
+        # Recursive array write: links[k] = [a, b, c] -> Box.new(a, b, c).
+        # Ruby's auto-extend applies: grow the array up to k first.
         rat = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) && @inf.recursive_array_elem(t) }
         if rat && value && value.type == :array
           cls = link_class_name(rat)
-          line("#{recv_s}[#{ex(key)}] = #{cls}.new(#{value.children.map { |c| ex(c) }.join(", ")})")
+          rhs = "#{cls}.new(#{value.children.map { |c| ex(c) }.join(", ")})"
+          emit_oob_write(recv, recv_s, key, rhs, force: true) ||
+            line("#{recv_s}[#{ex(key)}] = #{rhs}")
+          return
+        end
+        value_s = ex(value)
+        # Mixed-type receivers (nested literals like `ea[2][1] = nil`,
+        # where ea[2] is statically String | Array): Ruby dispatches at
+        # runtime; Crystal needs the is_a? narrowing to see []=. Before
+        # the String rewrite: the Array member is the write target.
+        rt = @inf.type(recv)
+        if rt.any? { |t| t.is_a?(Inference::ArrayT) } &&
+           rt.any? { |t| !t.is_a?(Inference::ArrayT) && t != :unknown && t != :nil }
+          line("__recv = #{recv_s}")
+          line("if __recv.is_a?(Array)")
+          indent { line("__recv[#{ex(key)}] = #{value_s}") }
+          line("end")
           return
         end
         # String index assignment: Crystal strings are immutable.
@@ -1107,9 +1170,12 @@ module Crystalize
           line("#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]")
           return
         end
-        value_s = ex(value)
-        if value && @inf.nilable?(value) && !hash_typed_recv?(recv)
-          # Assigning a nilable value to a typed Crystal array needs not_nil!.
+        # Ruby's []= auto-extends the array with nils on out-of-bounds
+        # indexes; Crystal raises IndexError.
+        return if emit_oob_write(recv, recv_s, key, value_s)
+        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv)
+          # Assigning a nilable value to a typed Crystal array needs not_nil!
+          # (a literal nil is an explicit Ruby nil store, not a nilable read).
           value_s = "#{value_s}.not_nil!"
         end
         line("#{recv_s}[#{ex(key)}] = #{value_s}")
@@ -1120,6 +1186,34 @@ module Crystalize
 
     def array_typed?(node)
       @inf.type(node).any? { |t| t.is_a?(Inference::ArrayT) }
+    end
+
+    # Ruby's []= auto-extends arrays past their end (nil-filling the
+    # gap); Crystal raises IndexError. Emits the extend loop for
+    # nilable-element arrays declared as `[] of T` (the annotation
+    # matches the elem union); returns true when emitted, false when
+    # the caller should write plainly. force: recursive arrays are
+    # nilable by construction (auto-extend).
+    def emit_oob_write(recv, recv_s, key, value_str, force: false)
+      at = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) }
+      return false unless at && %i[lvar ivar].include?(recv.type) &&
+                          !hash_typed_recv?(recv)
+      return false unless force ||
+                          ((at.elem - [:unknown]).include?(:nil) && @inf.empty_declared?(at))
+      if key && %i[lvar int].include?(key.type)
+        key_s = ex(key)
+        line("while #{recv_s}.size <= #{key_s}")
+        indent { line("#{recv_s} << nil") }
+        line("end")
+        line("#{recv_s}[#{key_s}] = #{value_str}")
+      else
+        line("__idx = #{ex(key)}")
+        line("while #{recv_s}.size <= __idx")
+        indent { line("#{recv_s} << nil") }
+        line("end")
+        line("#{recv_s}[__idx] = #{value_str}")
+      end
+      true
     end
 
     # Array-ish receivers for Enumerator wrapping: typed arrays, array
@@ -1214,7 +1308,8 @@ module Crystalize
         [emit_hash(node), 100]
       when :if
         cond, t, f = *node
-        ["#{ex(cond, 11)} ? #{ex(t, 10)} : #{ex(f, 10)}", 10]
+        cond_s = pred_cond_str(cond, t, f) || ex(cond, 11)
+        ["#{cond_s} ? #{ex(t, 10)} : #{ex(f, 10)}", 10]
       when :and
         left = node.children[0]
         if left && left.type == :lvar && @inf.nilable?(left)
@@ -1285,16 +1380,37 @@ module Crystalize
           return ["#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]", 5]
         end
         value_s = ex(value)
-        if value && @inf.nilable?(value) && !hash_typed_recv?(recv)
+        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv)
           value_s = "#{value_s}.not_nil!"
         end
         return ["#{recv_s}[#{ex(key)}] = #{value_s}", 5]
       end
 
       # String#<< appends in place in Ruby; Crystal strings are immutable.
+      # A String-or-Array union (polymorphic `res = src.class.new`)
+      # dispatches through the shard: no single Crystal method fits both.
       if meth == :<< && args.size == 1 && @inf.type(recv).include?(:string)
+        rt = @inf.type(recv)
         recv_s = ex(recv, 40)
+        if rt.any? { |t| t.is_a?(Inference::ArrayT) }
+          ruby_compat!
+          return ["#{recv_s} = Ruby.shovel(#{recv_s}, #{ex(args[0], 41)})", 5]
+        end
         return ["#{recv_s} = #{recv_s} + #{ex(args[0], 41)}", 5]
+      end
+
+      # Array pushes of subclass-instance unions cast to the most
+      # derived class: the container types collapsed (see
+      # container_type_name), so the raw union would not fit `<< (T)`.
+      if meth == :<< && args.size == 1 &&
+         @inf.type(recv).any? { |t| t.is_a?(Inference::ArrayT) }
+        vt = @inf.type(args[0])
+        insts = vt.select { |t| t.is_a?(Inference::InstanceT) }
+        collapsed = collapse_instance_types(insts)
+        if insts.size > 1 && collapsed.size < insts.size
+          target = union_type_name(collapsed)
+          return ["#{ex(recv, 40)}.<<(#{ex(args[0], 41)}.as(#{target}))", 90] if target
+        end
       end
 
       # Bang (mutating) methods do not exist in Crystal: reassignment.
@@ -1369,7 +1485,17 @@ module Crystalize
         end
         recv_s = nilsafe_recv_str(recv, :[])
         key_s = narrowed_args_str(args)
-        read_s = @inf.hash_unknown_read[node] ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
+        # Recursive arrays are grown by Ruby-style auto-extending
+        # writes: reads past the end must return nil like Ruby's.
+        # Mixed String-or-Array receivers (polymorphic sequences):
+        # Ruby's OOB read returns nil; both #[]? overloads exist.
+        # Range slices are excluded: they feed splat-new base chains.
+        rat = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) && @inf.recursive_array_elem(t) }
+        mixed_seq = args.size == 1 && args[0] &&
+                    !%i[irange erange].include?(args[0].type) &&
+                    t0.include?(:string) &&
+                    t0.any? { |t| t.is_a?(Inference::ArrayT) }
+        read_s = @inf.hash_unknown_read[node] || rat || mixed_seq ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
         return [read_s, 90]
       end
 
@@ -1446,11 +1572,17 @@ module Crystalize
           base = ex(args[0].children[0], 40)
           positional = (0...arity).map do |i|
             elem = "#{base}[#{i}]"
-            ev = @inf.init_param_evidence(klass, i)
-            t = ev && !ev.empty? && (ev - %i[unknown]).any? ? union_type_name(ev - [:unknown]) : nil
+            real = splat_param_union(klass, i)
+            t = real.any? ? union_type_name(real) : nil
             t = "String | Char" if t == "String"
+            t = "String | Char | Nil" if t == "String | Nil"
             t ||= FALLBACK_PARAM_TYPE
-            "#{elem}.as(#{t})"
+            # Splat sources are generic unions: Crystal may instantiate
+            # element types that never overlap T (branches guarded
+            # false at runtime), which plain .as rejects at compile
+            # time. as? accepts any source; not_nil! keeps non-nilable
+            # annotations tight.
+            t.include?("Nil") ? "#{elem}.as?(#{t})" : "#{elem}.as?(#{t}).not_nil!"
           end.join(", ")
           return ["#{recv_s}.new(#{positional})", 90]
         end
@@ -1893,7 +2025,31 @@ module Crystalize
     end
 
     # Renders a condition, fixing Ruby truthiness for nilable expressions.
-    def cond_expr(cond)
+    # `v = x.is_a?(K); v ? A : B`: inline the re-test so Crystal narrows
+    # the branches. When the branches never read x but index another
+    # lvar (the same-kind-sequences idiom `string ? seq2[j, 1] :
+    # seq2[j]` with `string = seq1.is_a?(String)`), retarget the check
+    # at that lvar: the sequences are the same kind by construction,
+    # and only the re-test on the read variable narrows it.
+    def pred_cond_str(cond, t, f)
+      return nil unless cond && cond.type == :lvar
+      pred = @inf.cond_pred(cond)
+      return nil unless pred
+      subj, _meth, klass = pred.children
+      return ex(pred, 11) unless subj && subj.type == :lvar
+      sname = subj.children[0].to_s
+      return ex(pred, 11) if references_names?(t, [sname]) || references_names?(f, [sname])
+      retarget = [t, f].find do |b|
+        b && b.type == :send && b.children[1] == :[] &&
+          b.children[0] && b.children[0].type == :lvar
+      end
+      return ex(pred, 11) unless retarget
+      recv = retarget.children[0]
+      return ex(pred, 11) unless recv.children[0].to_s != sname
+      "#{ex(recv, 11)}.is_a?(#{ex(klass, 90)})"
+    end
+
+    def cond_expr(cond, t = nil, f = nil)
       if cond.type == :lvasgn
         # Assignment in a condition (`if i = arr.index(x)`): the caller
         # hoists the assignment; the condition tests the variable.
@@ -1902,6 +2058,11 @@ module Crystalize
         return "!#{name}.nil?" if t.include?(:nil) && !t.include?(:bool)
         return "#{name} == true" if t.include?(:nil) && t.include?(:bool)
         return name.to_s
+      end
+      # `v = x.is_a?(K); if v ...`: re-test x.is_a?(K) inline so
+      # Crystal narrows the branches (the mirrored variable cannot).
+      if cond.type == :lvar && (pcs = pred_cond_str(cond, t, f))
+        return pcs
       end
       if cond.type == :and && cond.children[0] &&
          cond.children[0].type == :lvar && @inf.nilable?(cond.children[0])
@@ -1912,6 +2073,11 @@ module Crystalize
         t = @inf.type(inner)
         if t.include?(:nil) && !t.include?(:bool)
           return t.include?(:bool) ? "#{ex(inner)} == true" : "#{ex(inner)}.nil?"
+        end
+        # `if !v` with `v = x.is_a?(K)`: inline the re-test so the else
+        # branch narrows.
+        if inner.type == :lvar && (pred = @inf.cond_pred(inner))
+          return "!#{ex(pred, 11)}"
         end
         return ex(inner)
       end
@@ -1974,12 +2140,18 @@ module Crystalize
       if node.children.empty?
         at = @inf.arr_typed[node]
         if at && @inf.recursive_array_elem(at)
-          return "[] of #{link_class_name(at)}"
+          # Recursive arrays grow through Ruby-style auto-extending
+          # writes: the nil-filled gaps make the element nilable.
+          return "[] of #{link_class_name(at)}?"
         end
-        t = at ? container_type_name(at.elem - [:unknown]) : nil
+        collapse = at && !@inf.arr_multi_pusher?(at) && !@inf.arr_exact_instance_push?(at)
+        t = at ? container_type_name(at.elem - [:unknown], collapse_instances: collapse) : nil
         raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
         return "[] of #{t}"
       end
+      # Tuple-returning method: emit a positional-type tuple literal so
+      # `a, b = m()` destructuring gives each target its own type.
+      return "{#{node.children.map { |c| ex(c) }.join(", ")}}" if @inf.tuple_array?(node)
       "[#{node.children.map { |c| ex(c) }.join(", ")}]"
     end
 
@@ -2149,19 +2321,49 @@ module Crystalize
     # widening keeps writes working); arrays holding Int64 literals
     # (and mixed unions) type as Int64. String containers include Char:
     # Ruby's String#[i] produces 1-char Strings, Crystal's Char.
-    def container_type_name(union)
+    # collapse_instances: instance-unions with subclass pairs fold to
+    # the most derived class -- legitimate only when no other class
+    # pushes into the container (a subclass sharing the ivar really
+    # produces the union).
+    def container_type_name(union, collapse_instances: true)
       return "Int32" if union == [:int]
       return "Int64" if union == [:int64] || union == [:int, :int64]
       return "String | Char" if union == [:string]
+      inst = union.select { |t| t.is_a?(Inference::InstanceT) }
+      if collapse_instances && inst.size > 1
+        collapsed = collapse_instance_types(inst)
+        union = collapsed + (union - inst) if collapsed.size < inst.size
+        return union_type_name(union) unless union.any? { |t| t == :unknown || t == :nil }
+      end
       # Crystal cannot use uninstantiated generics in unions: Array(T)
       # members fall back to the instance-or-string union.
       if union.any? { |t| t.is_a?(Inference::InstanceT) } &&
          union.any? { |t| t.is_a?(Symbol) && t != :unknown && t != :nil }
-        inst = union.select { |t| t.is_a?(Inference::InstanceT) }
-                    .map(&:path).uniq
-        return inst.join(" | ")
+        inst2 = union.select { |t| t.is_a?(Inference::InstanceT) }
+                     .map(&:path).uniq
+        return inst2.join(" | ")
       end
       union_type_name(union)
+    end
+
+    # Drop superclass InstanceTs when a derived class is also present.
+    def collapse_instance_types(insts)
+      insts.reject do |a|
+        aterm = a.path.split("::").last
+        insts.any? do |b|
+          next false if b.equal?(a)
+          superclass_of?(b.path.split("::").last, aterm)
+        end
+      end
+    end
+
+    def superclass_of?(sub_term, super_term)
+      s = @inf.class_super[sub_term]
+      while s
+        return true if s == super_term
+        s = @inf.class_super[s]
+      end
+      false
     end
 
     def line_of(node)

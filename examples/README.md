@@ -32,3 +32,6 @@ Levels:
 - 24 (level 4): integer width (64-bit promotion), String#% through
   format, scan with capture groups.
 - 25 (level 4): Enumerator, lazy chains, loop/StopIteration.
+- 26 (level 4): tuple returns -- fixed-arity array returns destructured
+  at every call site become Crystal tuple literals, giving each masgn
+  target its own positional type.

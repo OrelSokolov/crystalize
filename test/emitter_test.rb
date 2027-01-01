@@ -405,6 +405,97 @@ class EmitterTest < Minitest::Test
     assert_includes out, %(word = word + "e")
   end
 
+  def test_tuple_return_destructures_positionally
+    out = convert(<<~RUBY)
+      def name_and_age
+        ["Ada", 36]
+      end
+
+      name, age = name_and_age
+      puts age + 1
+    RUBY
+    assert_includes out, "def name_and_age"
+    assert_includes out, "{\"Ada\", 36}"
+    assert_includes out, "name, age = name_and_age"
+  end
+
+  def test_array_return_keeps_array_literal_when_call_site_reads_it
+    out = convert(<<~RUBY)
+      def pair
+        [1, 2]
+      end
+
+      x = pair
+      puts x.first
+    RUBY
+    assert_includes out, "x = pair"
+    refute_includes out, "{1, 2}"
+  end
+
+  def test_guard_typed_splat_initialize_parameter
+    out = convert(<<~RUBY)
+      class Item
+        def initialize(*args)
+          @name, @count = *args
+          fail "bad count" unless @count.is_a? Integer
+        end
+      end
+
+      Item.new("x", 2)
+    RUBY
+    assert_includes out, "__arg1 : Int32"
+  end
+
+  def test_empty_array_exact_instance_pushes_keep_union
+    out = convert(<<~RUBY)
+      class Base; end
+
+      class Sub < Base; end
+
+      out = []
+      out << Base.new
+      out << Sub.new
+      puts out.size
+    RUBY
+    assert_includes out, "[] of Base | Sub"
+  end
+
+  def test_index_assignment_auto_extends_nilable_array
+    out = convert(<<~RUBY)
+      vector = []
+      vector[0] = nil
+      vector[3] = 7
+    RUBY
+    assert_includes out, "[] of Nil | Int32"
+    assert_includes out, "while vector.size <= 3"
+    assert_includes out, "vector << nil"
+    assert_includes out, "vector[3] = 7"
+  end
+
+  def test_mirrored_is_a_predicate_inlines_into_condition
+    out = convert(<<~RUBY)
+      def pick(seq)
+        string = seq.is_a?(String)
+        string ? seq[0, 1] : seq[0]
+      end
+
+      pick("ab")
+      pick(["a", "b"])
+    RUBY
+    assert_includes out, "if seq.is_a?(String)"
+    refute_includes out, "if string"
+  end
+
+  def test_responds_to_guard_not_niled
+    out = convert(<<~RUBY)
+      def finisher(cb)
+        cb.finish if cb.respond_to? :finish
+      end
+    RUBY
+    assert_includes out, "cb.responds_to?(:finish)"
+    refute_includes out, "cb.not_nil!.responds_to?"
+  end
+
   def test_unpack_u_becomes_codepoints
     out = convert("s.unpack(\"U*\")")
     assert_includes out, "s.codepoints"
