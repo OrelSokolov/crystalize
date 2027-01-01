@@ -67,6 +67,44 @@ module Crystalize
       @arr_typed.values.any? { |x| x.equal?(at) }
     end
 
+    # True, когда переменная с таким именем где-то получает []=:
+    # гетерогенный массив, присваиваемый ей, маршрутизируется в
+    # Ruby::V2::DynArray (авто-расширение Ruby с nil невыразимо
+    # union'ом Crystal — в Array(Int32 | String) нельзя запушить nil).
+    def oob_write_name?(name)
+      @oob_write_names.include?(name.to_s)
+    end
+
+    # Гетерогенный массив: два и более члена-элемента из разных
+    # семейств. Численное семейство (Int32/Int64/Float64) — «однородное»
+    # для Crystal (union там работает); Symbol в Crystal нет — исключаем
+    # из маршрутизации.
+    def hetero_array?(at)
+      elems = at.elem - [:unknown, :nil]
+      return false if elems.size < 2
+      return false if elems.all? { |e| %i[int int64 float].include?(e) }
+      return false if elems.include?(:symbol)
+      true
+    end
+
+    # Pre-pass: имена получателей вызовов []= (lvar/ivar) — решение о
+    # маршрутизации принимается при эмиссии присваивания, которое в
+    # порядке кода идёт раньше самого []=.
+    def collect_oob_write_names(asts)
+      asts.each { |a| collect_oob_write_names_in(a) }
+    end
+
+    def collect_oob_write_names_in(node)
+      return unless node.respond_to?(:type)
+      if node.type == :send && node.children[1] == :[]=
+        recv = node.children[0]
+        if recv && %i[lvar ivar gvar cvar].include?(recv.type)
+          @oob_write_names << recv.children[0].to_s
+        end
+      end
+      node.children.each { |c| collect_oob_write_names_in(c) }
+    end
+
     # The def a method call on an instance of `path` resolves to:
     # the owner class's own def, else its ancestors' (name collisions
     # across namespaces are a known limitation).
@@ -108,11 +146,19 @@ module Crystalize
       @masgn_ivar_order = Hash.new { |h, k| h[k] = {} } # class => {ivar => masgn index}
       @recursive_arrays = {}.compare_by_identity # ArrayT => [pos types from write literal]
       @class_stack = []
+      @defs_stack = [] # true = inside `def self.x`, false = instance def
       @class_super = {}
       @init_calls = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
       @defs = {}
+      @defs_all = {} # method name => [def nodes] (every def, for ** forwarding resolution)
+      @self_defs_by_class = Hash.new { |h, k| h[k] = {} } # class name => {method => def self.m node}
       @kwargs_defs = {}.compare_by_identity # def node => { kwrest:, keys: [], defaults: {} }
       @kwargs_methods = {}  # method name => true
+      # **opts kwargs-forwarding classification (computed once after the
+      # passes; @kwargs_defs is rebuilt per pass, these are not):
+      @kwargs_expand = {}.compare_by_identity # def node => {params:, forward:, reads:, refuse:}
+      @kwrest_forward = {}.compare_by_identity # forward hash node => [target key names]
+      @kwrest_reads = {}.compare_by_identity # opts-read send node => parameter key
       @proc_calls = Hash.new { |h, k| h[k] = [] } # var name => [ [union|nil, ...] ]
       @call_evidence = Hash.new { |h, k| h[k] = [] } # method name => [ [union|nil, ...] ]
       @module_functions = [] # method names given to module_function
@@ -145,7 +191,9 @@ module Crystalize
       @block_calls = {}.compare_by_identity # call node => has a block attached
       @current_def = nil
       @returns = []
+      @oob_write_names = [] # имена переменных, получающих []=
       pre_scan_defs_and_calls(asts)
+      collect_oob_write_names(asts)
       # Multiple passes: argument types discovered in one pass refine the
       # parameter types of the next, so types propagate through call chains
       # (driver -> similarity -> word_letter_pairs -> hash keys).
@@ -154,6 +202,7 @@ module Crystalize
         @scopes = [{}]
         @ivars = {}
         @class_stack = []
+        @defs_stack = []
         @class_super = {}
         @kwargs_defs = {}.compare_by_identity
         @kwargs_methods = {}
@@ -175,6 +224,10 @@ module Crystalize
           @def_ret_cache[dnode] = @t[dnode] if @t[dnode]
         end
       end
+      # Post-pass: **opts defs that forward kwargs get an expanded
+      # signature (union of the targets' kwargs keys plus the keys they
+      # read); the emitter consumes the classification per def.
+      classify_kwargs_forwarding
     end
 
     def pre_scan_defs_and_calls(asts)
@@ -263,10 +316,31 @@ module Crystalize
     end
 
     # Dissolved **opts parameters: [key, default-node-or-nil] pairs.
+    # Expanded (kwargs-forwarding) defs take their parameters from
+    # kwargs_expand instead, so the dissolution list stays empty.
     def kwargs_params(def_node)
+      return [] if @kwargs_expand.key?(def_node)
       info = @kwargs_defs[def_node]
       return [] unless info
       info[:keys].map { |k| [k, info[:defaults][k]] }
+    end
+
+    # kwargs-forwarding classification for a def (nil when the def does
+    # not forward **opts): {params:, forward:, reads:, refuse:}.
+    def kwargs_expand(def_node)
+      @kwargs_expand[def_node]
+    end
+
+    # Key names a forwarding call site passes to its target (nil when
+    # the hash node is not a classified forwarding site).
+    def kwrest_forward_keys(hash_node)
+      @kwrest_forward[hash_node]
+    end
+
+    # Parameter key an opts-read node rewrites to (nil when the node is
+    # not a recognized read of a **opts parameter).
+    def kwrest_read(node)
+      @kwrest_reads[node]
     end
 
     # Statements dropped by **opts dissolution (the `k = opts.fetch(:k, d)`
@@ -327,8 +401,10 @@ module Crystalize
 
       if node.type == :def
         @defs[node.children[0].to_s] ||= node
+        (@defs_all[node.children[0].to_s] ||= []) << node
       elsif node.type == :defs
         @defs[node.children[1].to_s] ||= node
+        (@defs_all[node.children[1].to_s] ||= []) << node
       elsif node.type == :send
         recv, meth, *args = node.children
         @send_sites[meth.to_s] << node
@@ -379,9 +455,18 @@ module Crystalize
         name, args_node, body = node.children[1], node.children[2], node.children[3]
         mname = name.to_s
         @defs[mname] ||= node
+        cname = @class_stack.last
+        if cname
+          @methods_owners[mname] << cname unless @methods_owners[mname].include?(cname)
+          @defs_by_class[cname][mname] = node
+          @self_defs_by_class[cname][mname] = node
+        end
+        build_kwargs_info(node, mname, args_node)
         push_scope
         seed_args(args_node, mname)
+        @defs_stack << true
         walk(body)
+        @defs_stack.pop
         pop_scope
         @t[node] = body ? type(body) : [:nil]
       when :lvasgn
@@ -735,12 +820,14 @@ module Crystalize
       @current_def = node
       @returns = []
       @is_a_preds = {}
+      @defs_stack << false
       walk(body)
       @t[node] = union_all(@returns + [body ? type(body) : [:nil]])
       @current_def = prev_def
       @returns = prev_returns
       @is_a_preds = prev_preds
       pop_scope
+      @defs_stack.pop
       mark_tuple_def(node, mname)
     end
 
@@ -895,6 +982,14 @@ module Crystalize
 
     def send_type(node, recv, meth, rest)
       if recv.nil?
+        # Bare `new` inside `def self.x` constructs the enclosing class:
+        # `def self.parse; new(...); end` returns InstanceT of it.
+        if meth == :new && @defs_stack.last == true && @class_stack.last
+          base = @class_stack[0..-2].join("::")
+          full = base.empty? ? @class_stack.last : "#{base}::#{@class_stack.last}"
+          record_init_call(@class_stack.last, rest)
+          return [InstanceT.new(full)]
+        end
         return case meth
                when :Integer then [:int]
                when :Float then [:float]
@@ -943,7 +1038,7 @@ module Crystalize
           return type(rest[-1])
         end
         [:unknown]
-      when :<<
+      when :<<, :push, :unshift
         # Ivar receivers resolve their ArrayT through the class chain
         # (the flat @ivars union would accumulate into another,
         # unrelated class's same-named ivar). Track which classes push:
@@ -964,11 +1059,24 @@ module Crystalize
         end
         at ||= rt.find { |x| x.is_a?(ArrayT) }
         if at
+          rest.each do |a|
+            vt = type(a)
+            # An exact single-instance push (a real X flowed in, not a
+            # def-return union): blocks the subclass collapse.
+            @arr_exact_inst[at] = true if vt.size == 1 && vt.first.is_a?(InstanceT)
+            at.elem = union(at.elem, vt)
+          end
+          return [at]
+        end
+        [:unknown]
+      when :concat
+        # concat(xs): the receiver's elements gain xs' element types
+        # (a non-array argument contributes its own type, e.g. chars).
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        if at && rest[0]
           vt = type(rest[0])
-          # An exact single-instance push (a real X flowed in, not a
-          # def-return union): blocks the subclass collapse.
-          @arr_exact_inst[at] = true if vt.size == 1 && vt.first.is_a?(InstanceT)
-          at.elem = union(at.elem, vt)
+          eat = vt.find { |x| x.is_a?(ArrayT) }
+          at.elem = union(at.elem, eat ? eat.elem : vt)
           return [at]
         end
         [:unknown]
@@ -992,7 +1100,7 @@ module Crystalize
         # x.class: each union member maps to its own class object; the
         # `.new`/`<<` reasoning above treats it as the member itself.
         type(recv)
-      when :inspect, :to_s, :upcase, :downcase, :capitalize, :reverse,
+      when :inspect, :to_s, :upcase, :downcase, :capitalize,
            :strip, :chomp, :join, :gsub, :sub
         [:string]
       when :split, :chars
@@ -1003,7 +1111,13 @@ module Crystalize
         return [inner] if inner
         return [at] if at
         [:unknown]
-      when :sort, :uniq, :reverse
+      when :sort, :uniq
+        at = rt.find { |x| x.is_a?(ArrayT) }
+        at ? [at] : [:unknown]
+      when :reverse
+        # String#reverse -> String; Array#reverse -> Array. (A dead
+        # duplicate in the string list typed every reverse as String.)
+        return [:string] if rt.include?(:string)
         at = rt.find { |x| x.is_a?(ArrayT) }
         at ? [at] : [:unknown]
       when :size, :length, :count, :sum, :first, :last, :max, :round, :to_i
@@ -1028,11 +1142,19 @@ module Crystalize
           nxt = @t[d] || @def_ret_cache[d]
           return nxt if nxt && (nxt - [:unknown]).any?
         end
-        # Const-receiver module/class calls resolve like bare calls:
+        # Const-receiver module/class calls resolve through the owning
+        # class map (same-named self-methods in different classes must
+        # not shadow each other), falling back to the first-seen def:
         # `Diff::LCS::Change.from_a(arr)` types as the def's return.
-        if recv && recv.type == :const && (d = @defs[meth.to_s])
-          nxt = @t[d] || @def_ret_cache[d]
-          return nxt if nxt && (nxt - [:unknown]).any?
+        if recv && recv.type == :const
+          if (d = def_for_instance(const_path(recv), meth))
+            nxt = @t[d] || @def_ret_cache[d]
+            return nxt if nxt && (nxt - [:unknown]).any?
+          end
+          if (d = @defs[meth.to_s])
+            nxt = @t[d] || @def_ret_cache[d]
+            return nxt if nxt && (nxt - [:unknown]).any?
+          end
         end
         if binary_arith?(meth, rest)
           arithmetic_type(meth, type(recv), rest[0] ? type(rest[0]) : [])
@@ -1222,8 +1344,14 @@ module Crystalize
       @kwargs_defs[def_node] = info
       # Collect fetch keys and default values from the body; call-site keys
       # are appended when the calls are walked.
-      collect_fetches(def_node.children[2], info)
+      collect_fetches(def_body(def_node), info)
       info
+    end
+
+    # Body of a def/defs node (children differ: def is [name, args, body],
+    # defs is [recv, name, args, body]).
+    def def_body(node)
+      node.type == :defs ? node.children[3] : node.children[2]
     end
 
     def collect_fetches(node, info)
@@ -1244,6 +1372,259 @@ module Crystalize
         end
       end
       node.children.each { |c| collect_fetches(c, info) }
+    end
+
+    # ---- **opts kwargs forwarding ----
+
+    # Classify every **opts def that forwards kwargs (`T.m(**opts, ...)`):
+    # its signature expands to the union of the targets' kwargs keys plus
+    # the keys it reads, and each forwarding site becomes explicit named
+    # arguments. P1 pure pass-through, P2 +reads, P3 +extras (emitted
+    # literally at the site by the emitter), P4 multi-target (union;
+    # conflicting defaults refuse). Shapes that cannot be resolved store
+    # a refuse reason the emitter raises per file.
+    def classify_kwargs_forwarding
+      @kwargs_defs.each do |def_node, info|
+        body = def_body(def_node)
+        next unless body
+        kwrest = info[:kwrest]
+        sites = []
+        # AST nodes compare structurally: two identical `**opts` splat
+        # hashes would collide in a plain Hash, so every node-keyed map
+        # here is compare_by_identity.
+        reads = {}.compare_by_identity
+        unrecognized = []
+        consumed = []
+        collect_kwrest_uses(body, kwrest, sites, reads, unrecognized, consumed)
+        if sites.empty?
+          # Pure dissolution (no forwarding): an unrecognized opts use
+          # would emit a reference to the dissolved variable (or drop a
+          # mismatched fetch-assign), so refuse instead. Recognized
+          # direct reads (`opts[:k]`, inline fetches) become parameters
+          # and the emitter rewrites each read node to its reference.
+          unless unrecognized.empty?
+            @kwargs_expand[def_node] = { params: [], forward: {}, reads: {},
+                                         refuse: "unsupported use of **#{kwrest} (this def does not forward; only opts reads are convertible)" }
+            next
+          end
+          next if reads.empty?
+          reads.each do |node, pair|
+            key, default = pair
+            sym = key.to_sym
+            unless info[:keys].include?(sym)
+              info[:keys] << sym
+              info[:defaults][sym] = default
+            end
+            @kwrest_reads[node] = key
+          end
+          next
+        end
+        params, refuse = kwargs_contract(def_node)
+        forward = {}.compare_by_identity
+        sites.each do |send_node, hash_node|
+          target = resolve_forward_target(send_node)
+          keys = []
+          if target
+            tparams, = kwargs_contract(target)
+            keys = tparams.map { |k, _| k }
+          end
+          forward[hash_node] = keys
+        end
+        read_map = {}.compare_by_identity
+        reads.each { |node, pair| read_map[node] = pair[0] }
+        @kwargs_expand[def_node] = { params: params, forward: forward, reads: read_map, refuse: refuse }
+        @kwrest_forward.merge!(forward)
+        @kwrest_reads.merge!(read_map)
+      end
+    end
+
+    # Every kwrest reference in a body must be a recognized pattern: a
+    # read (`opts[:k]`, `opts.fetch(:k, d)`, `k = opts.fetch(:k, d)` with
+    # a matching target name) or a forwarding site. Anything else makes
+    # the def unconvertible (the emitted code would reference a variable
+    # that no longer exists). reads: node => [key, default_node_or_nil];
+    # consumed: nodes already handled as a receiver.
+    def collect_kwrest_uses(node, kwrest, sites, reads, unrecognized, consumed)
+      return unless node.is_a?(Parser::AST::Node)
+      case node.type
+      when :send
+        recv, meth, *rest = node.children
+        rest.each do |a|
+          next unless a.type == :hash
+          kwsplat = a.children.find { |c| c.type == :kwsplat }
+          next unless kwsplat
+          inner = kwsplat.children[0]
+          if inner && inner.type == :lvar && inner.children[0].to_s == kwrest
+            consumed << inner
+            sites << [node, a]
+          else
+            unrecognized << node
+          end
+        end
+        if recv && recv.type == :lvar && recv.children[0].to_s == kwrest
+          key_node = rest[0]
+          if (meth == :[] || meth == :fetch) && key_node && key_node.type == :sym
+            consumed << recv
+            # Keys are normalized to String (the explicit-kwargs path and
+            # the signature emit with String keys). `opts[:k]` yields nil
+            # for a missing key in Ruby, so the parameter defaults to a
+            # synthesized nil node; `opts.fetch(:k)` without a default
+            # raises, so it stays required (default node nil).
+            default = meth == :fetch ? rest[1] : Parser::AST::Node.new(:nil)
+            reads[node] = [key_node.children[0].to_s, default]
+            return
+          end
+          unrecognized << node
+          return
+        end
+      when :lvasgn
+        target, value = node.children
+        if value && value.type == :send && value.children[0] &&
+           value.children[0].type == :lvar && value.children[0].children[0].to_s == kwrest &&
+           value.children[1] == :fetch && value.children[2] && value.children[2].type == :sym
+          # The lvasgn target is the bare name symbol (not an lvar node).
+          if target.to_s == value.children[2].children[0].to_s
+            consumed << value.children[0]
+            reads[value] = [value.children[2].children[0].to_s, value.children[3]]
+            Array(value.children[3]).each { |c| collect_kwrest_uses(c, kwrest, sites, reads, unrecognized, consumed) }
+          else
+            # `x = opts.fetch(:k, d)` with x != :k: the statement gets
+            # dropped but x would stay undefined.
+            unrecognized << node
+          end
+          return
+        end
+      when :lvar
+        # Identity check: a structurally equal but distinct `(lvar opts)`
+        # node was not the one consumed.
+        if node.children[0].to_s == kwrest && consumed.none? { |c| c.equal?(node) }
+          unrecognized << node
+        end
+        return
+      end
+      node.children.each do |c|
+        collect_kwrest_uses(c, kwrest, sites, reads, unrecognized, consumed)
+      end
+    end
+
+    # Full kwargs contract of a def: explicit kwargs keys plus, for
+    # **opts, the keys it reads and the keys of every method it forwards
+    # to (transitively through wrapper chains). Returns
+    # [params, refuse_reason]; params = [[key, default_node_or_nil]].
+    def kwargs_contract(def_node, seen = {})
+      return [[], "recursive **opts forwarding (cycle through the chain)"] if seen[def_node]
+      seen = seen.merge(def_node => true)
+      # def is [name, args, body], defs is [recv, name, args, body].
+      args_node = def_node.type == :defs ? def_node.children[2] : def_node.children[1]
+      params = []
+      args_node.children.each do |a|
+        case a.type
+        when :kwarg
+          params << [a.children[0].to_s, nil]
+        when :kwoptarg
+          params << [a.children[0].to_s, a.children[1]]
+        end
+      end
+      kwrest_node = args_node.children.find { |a| a.type == :kwrestarg }
+      return [params, nil] unless kwrest_node
+      body = def_body(def_node)
+      return [params, nil] unless body
+      kwrest = kwrest_node.children[0].to_s
+      sites = []
+      reads = {}.compare_by_identity
+      unrecognized = []
+      consumed = []
+      collect_kwrest_uses(body, kwrest, sites, reads, unrecognized, consumed)
+      unless unrecognized.empty?
+        return [params, "unsupported use of **#{kwrest} (only reads and ** forwarding are convertible)"]
+      end
+      if sites.empty? && reads.empty?
+        return [params, "the **#{kwrest} contract of #{def_name_label(def_node)} is not closed (no known keys)"]
+      end
+      reads.each do |_node, pair|
+        key, default = pair
+        unless merge_kw_param(params, [key, default])
+          return [params, "conflicting defaults for keyword #{key} in **#{kwrest}"]
+        end
+      end
+      sites.each do |send_node, _hash_node|
+        target = resolve_forward_target(send_node)
+        if target.nil?
+          _, meth = send_node.children
+          return [params, "cannot forward **#{kwrest}: the signature of #{meth} is unknown (no such method in this project)"]
+        end
+        tparams, treason = kwargs_contract(target, seen)
+        return [params, treason] if treason
+        if tparams.empty?
+          _, meth = send_node.children
+          return [params, "cannot forward **#{kwrest} to #{meth}: it accepts no keyword arguments"]
+        end
+        tparams.each do |entry|
+          unless merge_kw_param(params, entry)
+            return [params, "conflicting defaults for keyword #{entry[0]} in the **#{kwrest} forwarding chain"]
+          end
+        end
+      end
+      [params, nil]
+    end
+
+    # Merge [key, default] into params; nil when the key arrives with a
+    # second, different default (the expanded wrapper cannot honor both).
+    def merge_kw_param(params, entry)
+      key, default = entry
+      existing = params.find { |k, _| k == key }
+      if existing
+        if existing[1] && default && !node_eq?(existing[1], default)
+          return nil
+        end
+        existing[1] ||= default
+      else
+        params << [key, default]
+      end
+      params
+    end
+
+    # The def a forwarding call resolves to (receiver instance type when
+    # known; class-level calls bind to `def self.m`; else name-based).
+    def resolve_forward_target(send_node)
+      recv, meth, = send_node.children
+      return nil unless meth
+      name = meth.to_s
+      if recv && %i[lvar ivar].include?(recv.type)
+        inst = type(recv).find { |t| t.is_a?(InstanceT) }
+        d = inst && def_for_instance(inst.path, meth)
+        return d if d
+      end
+      if recv && recv.type == :const
+        # Class-level call: bind to the receiver class's own `def self.m`.
+        # Name-based resolution would confuse same-named defs across
+        # namespaces (and can even pick the wrapper itself).
+        cname = recv.children[1].to_s
+        d = @self_defs_by_class[cname][name]
+        return d if d
+      end
+      if recv && (recv.type == :const || recv.type == :self)
+        selfdefs = (@defs_all[name] || []).select { |n| n.type == :defs }
+        return selfdefs.first if selfdefs.size == 1
+      end
+      @defs[name]
+    end
+
+    def def_name_label(def_node)
+      def_node.type == :defs ? "self.#{def_node.children[1]}" : def_node.children[0].to_s
+    end
+
+    # Structural equality of two AST nodes (default-value comparison).
+    def node_eq?(a, b)
+      return true if a.nil? && b.nil?
+      return false if a.nil? || b.nil?
+      return true if a.equal?(b)
+      return false unless a.type == b.type
+      return a.children == b.children if a.children.none? { |c| c.is_a?(Parser::AST::Node) }
+      a.children.size == b.children.size &&
+        a.children.zip(b.children).all? { |x, y|
+          x.is_a?(Parser::AST::Node) && y.is_a?(Parser::AST::Node) ? node_eq?(x, y) : x == y
+        }
     end
 
     def hash_new_node?(value)

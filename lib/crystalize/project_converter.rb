@@ -19,9 +19,16 @@ module Crystalize
       new(input_dir, output_dir).convert
     end
 
+    # Dry run: parses, analyzes and emits every file but writes nothing.
+    # Returns the same Stats: written lists convertible files, refused
+    # the ones with unsupported constructs.
+    def self.dry_run(input_dir)
+      new(input_dir, nil).convert
+    end
+
     def initialize(input_dir, output_dir)
       @input = File.expand_path(input_dir)
-      @output = File.expand_path(output_dir)
+      @output = output_dir && File.expand_path(output_dir)
       @stats = Stats.new([], [], [])
     end
 
@@ -39,7 +46,15 @@ module Crystalize
       rb_files.each do |path|
         rel = path[(@input.length + 1)..-1]
         source = File.read(path)
-        ast = Parser::CurrentRuby.parse(source)
+        begin
+          ast = Parser::CurrentRuby.parse(source)
+        rescue Parser::SyntaxError => e
+          # A file the parser cannot read refuses on its own; the rest
+          # of the project keeps converting.
+          @stats.refused << rel
+          @stats.issues << "#{rel}: syntax error: #{e.message.lines.first&.strip}"
+          next
+        end
         issues = Analyzer.new(ast).issues
         if issues.any?
           @stats.refused << rel
@@ -60,14 +75,24 @@ module Crystalize
           @stats.refused << rel
           @stats.issues.concat(e.issues.map { |i| "#{rel}:#{i}" })
           next
+        rescue StandardError => e
+          # An emitter bug must not kill the whole run: refuse this file
+          # with a diagnostic instead of crashing.
+          @stats.refused << rel
+          @stats.issues << "#{rel}: internal error: #{e.class}: #{e.message}"
+          next
         end
+        @stats.written << rel
+        next unless @output # dry run: emit succeeded, nothing to write
+
         out_path = File.join(@output, rel.sub(/\.rb\z/, ".cr"))
         FileUtils.mkdir_p(File.dirname(out_path))
         header = "# Crystalized from #{rel} by crystalize #{VERSION}\n"
         req = emitter.needs_ruby? ? %(require "ruby"\n) : ""
         File.write(out_path, header + req + crystal)
-        @stats.written << rel
       end
+
+      return @stats unless @output
 
       # The output is a runnable Crystal project: shard.yml wires the
       # ruby.cr compat dependency (shards install && crystal run app.cr).

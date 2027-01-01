@@ -12,6 +12,75 @@ class EmitterTest < Minitest::Test
     assert_includes out, %(puts("Hello, world"))
   end
 
+  def test_lvasgn_if_with_statement_branches
+    src = <<~RUBY
+      class X
+        def revoke!
+          regexp = if @behavior == :after
+            content = 'a'
+            /(x)(y)/m
+          else
+            content = 'b'
+            /(y)(z)/m
+          end
+          replace(regexp, content)
+        end
+      end
+    RUBY
+    out = convert(src)
+    assert_includes out, "regexp = if @behavior == :after"
+    assert_includes out, "content = \"a\""
+    assert_includes out, "else"
+    refute_includes out, " ? "
+  end
+
+  def test_lvasgn_if_with_value_branches_stays_ternary
+    out = convert("flag = true\nx = if flag\n  1\nelse\n  2\nend")
+    assert_includes out, "x = flag ? 1 : 2"
+  end
+
+  def test_static_send_becomes_direct_call
+    out = convert("s = 'x'\nputs s.send(:upcase)")
+    assert_includes out, "s.upcase"
+    refute_includes out, "send"
+  end
+
+  def test_dynamic_send_is_refused
+    err = assert_raises Crystalize::UnsupportedError do
+      convert("m = :upcase\ns = 'x'\nputs s.send(m)")
+    end
+    assert_includes err.message, "dynamic name"
+  end
+
+  def test_self_ivar_access_converts
+    src = <<~RUBY
+      class Box
+        def load
+          v = instance_variable_get(:@id)
+          instance_variable_set(:@id, v + 1)
+        end
+      end
+    RUBY
+    out = convert(src)
+    assert_includes out, "v = @id"
+    assert_includes out, "@id = v + 1"
+    refute_includes out, "instance_variable"
+  end
+
+  def test_foreign_ivar_access_is_refused
+    src = <<~RUBY
+      class Box
+        def load(other)
+          other.instance_variable_get(:@id)
+        end
+      end
+    RUBY
+    err = assert_raises Crystalize::UnsupportedError do
+      convert(src)
+    end
+    assert_includes err.message, "instance_variable_get"
+  end
+
   def test_integer_division_of_literals
     out = convert("a = 7 / 2")
     assert_includes out, "a = 7 // 2"
@@ -88,9 +157,82 @@ class EmitterTest < Minitest::Test
     assert_includes out, %(require "ruby")
   end
 
+  def test_empty_array_that_never_receives_elements_is_nil
+    out = convert("class V\n  def validate(x)\n    return [] if x.nil?\n    [1]\n  end\nend")
+    assert_includes out, "return [] of Nil"
+  end
+
+  def test_bare_new_in_class_method_types_as_instance
+    src = <<~RUBY
+      module M
+        class T
+          def self.parse
+            new
+          end
+
+          def output_dir(x)
+            x
+          end
+
+          def build
+            @dirs = []
+            t = M::T.parse
+            @dirs << t.output_dir(2)
+          end
+        end
+      end
+    RUBY
+    out = convert(src)
+    assert_includes out, "[] of Int32"
+  end
+
+  def test_return_ivar_assignment_as_expression
+    out = convert("class T\n  def f\n    return @flag = true\n  end\nend")
+    assert_includes out, "return @flag = true"
+  end
+
   def test_empty_array_with_append_is_typed
     out = convert("arr = []\narr << 1")
     assert_includes out, "arr = [] of Int32"
+  end
+
+  def test_empty_array_with_push_is_typed
+    out = convert("arr = []\narr.push(1)")
+    assert_includes out, "arr = [] of Int32"
+  end
+
+  def test_empty_array_with_multi_arg_push_is_typed
+    out = convert(%(arr = []\narr.push(1, "a")))
+    assert_includes out, "arr = [] of Int32 | String"
+  end
+
+  def test_empty_array_with_unshift_is_typed
+    out = convert(%(arr = []\narr.unshift("s")))
+    assert_includes out, %(arr = [] of String)
+  end
+
+  def test_empty_array_with_concat_is_typed
+    out = convert(%(arr = []\narr.concat(["a"])))
+    assert_includes out, %(arr = [] of String)
+  end
+
+  def test_empty_ivar_array_pushed_with_param_typed_by_call_site
+    src = "class A\n" \
+          "  def initialize\n    @items = []\n  end\n\n" \
+          "  def add(x)\n    @items.push(x)\n  end\n" \
+          "end\n\na = A.new\na.add(1)"
+    out = convert(src)
+    assert_includes out, "@items = [] of Int32"
+  end
+
+  def test_or_asgn_in_expression_position
+    out = convert(%(file = File.join(@tmp ||= Dir.mktmpdir("x"), "package.yaml")))
+    assert_includes out, %(File.join(@tmp ||= Dir.mktmpdir("x"), "package.yaml"))
+  end
+
+  def test_or_asgn_statement_kept
+    out = convert("@tmp ||= compute")
+    assert_includes out, "@tmp ||= compute"
   end
 
   def test_hash_with_default_is_typed
@@ -360,14 +502,17 @@ class EmitterTest < Minitest::Test
     assert_includes out, "private def b"
   end
 
-  def test_backref_prematch
-    out = convert("x = $\`")
-    assert_includes out, "x = $~.pre_match"
+  # Match references used to emit `$~.pre_match` / `$1` verbatim --
+  # syntax Crystal tolerates but never compiles (no such globals). They
+  # are refused now: correct use needs the MatchData in scope.
+  def test_backref_prematch_refused
+    err = assert_raises(Crystalize::UnsupportedError) { convert("x = $\`") }
+    assert_match(/match reference/, err.message)
   end
 
-  def test_nth_ref
-    out = convert("x = $1")
-    assert_includes out, "x = $1"
+  def test_nth_ref_refused
+    err = assert_raises(Crystalize::UnsupportedError) { convert("x = $1") }
+    assert_match(/match reference \$1/, err.message)
   end
 
   def test_string_index_write_rebuilds
@@ -509,5 +654,175 @@ class EmitterTest < Minitest::Test
   def test_empty_hash_default_typed
     out = convert("def f(o = {})\n  o[:k] ? 1 : 2\nend")
     assert_includes out, "o = {} of Symbol =>"
+  end
+
+  # ---- **opts kwargs forwarding ----
+
+  def test_kwargs_forwarding_expands_signature
+    src = "class Packer\n  def self.pack(manifest:, root: \".\")\n    manifest\n  end\nend\n\n" \
+          "class App\n  def self.pack(**opts)\n    Packer.pack(**opts)\n  end\nend"
+    out = convert(src)
+    assert_includes out, %(def self.pack(*, manifest, root = "."))
+    assert_includes out, "Packer.pack(manifest: manifest, root: root)"
+  end
+
+  def test_kwargs_forwarding_with_reads
+    src = "def inner(a:, b:)\n  [a, b]\nend\ndef wrapper(**opts)\n  a = opts.fetch(:a)\n  inner(**opts)\nend"
+    out = convert(src)
+    assert_includes out, "def wrapper(*, a, b)"
+    assert_includes out, "inner(a: a, b: b)"
+  end
+
+  def test_kwargs_forwarding_with_extra_pair
+    src = "def inner(a:)\n  a\nend\ndef wrapper(**opts)\n  inner(**opts, extra: 1)\nend"
+    out = convert(src)
+    assert_includes out, "inner(a: a, extra: 1)"
+  end
+
+  def test_kwargs_forwarding_multi_target_union
+    src = "def m1(x:, y: 1)\n  x\nend\ndef m2(x:, z: 2)\n  x\nend\n" \
+          "def wrapper(**opts)\n  m1(**opts)\n  m2(**opts)\nend"
+    out = convert(src)
+    assert_includes out, "def wrapper(*, x, y = 1, z = 2)"
+    assert_includes out, "m1(x: x, y: y)"
+    assert_includes out, "m2(x: x, z: z)"
+  end
+
+  def test_kwargs_forwarding_chain_expands_transitively
+    src = "def inner(a:)\n  a\nend\ndef mid(**opts)\n  inner(**opts)\nend\ndef outer(**opts)\n  mid(**opts)\nend"
+    out = convert(src)
+    assert_includes out, "def outer(*, a)"
+    assert_includes out, "mid(a: a)"
+  end
+
+  def test_kwargs_direct_read_rewritten_to_param
+    src = "def inner(a:)\n  a\nend\ndef wrapper(**opts)\n  v = opts[:a]\n  inner(**opts)\n  v\nend"
+    out = convert(src)
+    assert_includes out, "v = a"
+    # opts[:k] yields nil for a missing key in Ruby: optional-nil param.
+    assert_includes out, "def wrapper(*, a = nil)"
+  end
+
+  def test_kwargs_dissolution_without_forwarding_unchanged
+    out = convert("def render(template, **options)\n  size = options.fetch(:size, 12)\n  \"\#{template} size=\#{size}\"\nend")
+    assert_includes out, "def render(template, size = 12)"
+  end
+
+  def test_kwargs_forwarding_conflicting_defaults_refused
+    src = "def m1(x: 1)\n  x\nend\ndef m2(x: 2)\n  x\nend\n" \
+          "def wrapper(**opts)\n  m1(**opts)\n  m2(**opts)\nend"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/conflicting defaults/, err.message)
+  end
+
+  def test_kwargs_forwarding_to_kwargs_less_method_refused
+    src = "def inner(x)\n  x\nend\ndef wrapper(**opts)\n  inner(**opts)\nend"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/accepts no keyword arguments/, err.message)
+  end
+
+  def test_kwargs_unsupported_use_refused
+    src = "def inner(a:)\n  a\nend\ndef wrapper(**opts)\n  puts opts.inspect\n  inner(**opts)\nend"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/unsupported use of \*\*opts/, err.message)
+  end
+
+  def test_hash_splat_call_refused
+    src = "def f(a:)\n  a\nend\nh = { a: 1 }\nf(**h)"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/cannot forward \*\*splat/, err.message)
+  end
+
+  def test_kwargs_direct_read_in_dissolution_def
+    out = convert("def f(**options)\n  options[:k] ? 1 : 2\nend")
+    assert_includes out, "def f(k = nil)"
+    assert_includes out, "if k"
+  end
+
+  def test_kwargs_dissolution_required_params_before_defaulted
+    out = convert("def f(**options)\n  opt = options.fetch(:opt, 5)\n  req = options.fetch(:req)\n  [req, opt]\nend")
+    assert_includes out, "def f(req, opt = 5)"
+  end
+
+  def test_kwargs_mismatched_fetch_assign_refused
+    src = "def f(**options)\n  a = options.fetch(:req)\n  a\nend"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/unsupported use of \*\*options/, err.message)
+  end
+
+  def test_kwargs_bare_opts_use_in_dissolution_refused
+    src = "def f(**options)\n  puts options.inspect\n  1\nend"
+    err = assert_raises(Crystalize::UnsupportedError) { convert(src) }
+    assert_match(/unsupported use/, err.message)
+  end
+
+  def test_array_reverse_keeps_array_type
+    # Before the receiver-aware typing, reverse returned String for
+    # every receiver and the `<<` into an empty array could not infer.
+    out = convert("xs = [1, 2]\nresult = []\nxs.reverse.each { |x| result << x }\nputs result")
+    assert_includes out, "result = [] of Int32"
+  end
+
+  def test_io_globals_map_to_crystal_constants
+    out = convert("puts $stdout")
+    assert_includes out, "STDOUT"
+  end
+
+  def test_program_name_global_maps
+    out = convert(%(puts File.basename($0)))
+    assert_includes out, "PROGRAM_NAME"
+  end
+
+  def test_unknown_global_refused
+    err = assert_raises(Crystalize::UnsupportedError) do
+      convert("puts $DEBUG")
+    end
+    assert_match(/global variable \$DEBUG/, err.message)
+  end
+
+  def test_load_path_statements_dropped
+    out = convert(%($LOAD_PATH.unshift("lib")\nputs 1))
+    assert_includes out, "crystalize: $LOAD_PATH manipulation dropped"
+    refute_includes out, "unshift"
+  end
+
+  def test_regex_match_conditional_form
+    out = convert(%(if /b/ =~ "abc"\n  1\nend))
+    assert_includes out, %(if !"abc".match(/b/).nil?)
+  end
+
+  def test_regex_match_send_form_conditional
+    out = convert(%(if "abc" =~ /b/\n  1\nend))
+    assert_includes out, %(if !"abc".match(/b/).nil?)
+  end
+
+  def test_regex_match_value_form
+    out = convert(%(x = "abc" =~ /b/\nputs x))
+    assert_includes out, %(x = "abc".match(/b/).try(&.begin(0)))
+  end
+
+  def test_regex_match_nested_in_condition
+    out = convert(%(if "abc" =~ /b/ && true\n  1\nend))
+    assert_includes out, %(if !"abc".match(/b/).nil? && true)
+  end
+
+  def test_regex_match_loop_condition
+    out = convert(%(while "abc" =~ /b/\n  break\nend))
+    assert_includes out, %(while !"abc".match(/b/).nil?)
+  end
+
+  def test_regex_match_non_string_receiver_refused
+    err = assert_raises(Crystalize::UnsupportedError) { convert("x = 5 =~ /b/") }
+    assert_match(/String receiver/, err.message)
+  end
+
+  def test_regex_match_non_regexp_operand_refused
+    err = assert_raises(Crystalize::UnsupportedError) { convert(%(x = "abc" =~ 5)) }
+    assert_match(/non-regexp operand/, err.message)
+  end
+
+  def test_regex_match_unknown_receiver_allowed
+    out = convert("def f(word)\n  if word =~ /b/\n    1\n  end\nend")
+    assert_includes out, %(if !word.match(/b/).nil?)
   end
 end

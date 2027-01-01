@@ -35,6 +35,16 @@ module Crystalize
     CRYSTAL_KEYWORDS = %w[enum union lib annotation spawn abstract select pointer typeof sizeof
                            instance_sizeof offsetof out self_].freeze
 
+    # Ruby globals with Crystal equivalents: IO streams map to the stream
+    # constants (kernel.cr defines puts/print on STDOUT) and $0 to the
+    # program-name constant; the analyzer refuses every other $global.
+    GLOBALS = {
+      "$stdout" => "STDOUT",
+      "$stdin" => "STDIN",
+      "$stderr" => "STDERR",
+      "$0" => "PROGRAM_NAME",
+    }.freeze
+
     CONST_RENAME = {
       "StandardError" => "Exception",
       "RuntimeError" => "Exception",
@@ -88,6 +98,7 @@ module Crystalize
       @link_classes = {} # ArrayT => class name (recursive arrays)
       @link_class_defs = [] # generated class source lines
       @block_branch_cast = nil
+      @cond_depth = 0 # > 0 while emitting a condition (=~ form depends on it)
     end
 
     # True when the output calls into the ruby.cr shard and needs
@@ -151,7 +162,13 @@ module Crystalize
       case node.type
       when :lvasgn then emit_lvasgn(node)
       when :masgn then emit_masgn(node)
-      when :ivasgn then line("#{node.children[0]} = #{ex(node.children[1])}")
+      when :ivasgn
+        aname, avalue = *node
+        if dyn_routed_assign?(aname.to_s, avalue)
+          emit_dyn_assign(aname.to_s, avalue)
+        else
+          line("#{aname} = #{ex(avalue)}")
+        end
       when :casgn  then emit_casgn(node)
       when :op_asgn then emit_op_asgn(node)
       when :or_asgn, :and_asgn
@@ -215,6 +232,10 @@ module Crystalize
         line("#{id(name)} = #{value.children[0]}")
         return
       end
+      if dyn_routed_assign?(name.to_s, value)
+        emit_dyn_assign(id(name), value)
+        return
+      end
       if (ht = @inf.hash_new[node])
         key_t = union_type_name(ht.key_types) || "String"
         if value && value.type == :block
@@ -238,9 +259,12 @@ module Crystalize
       end
       if value && value.type == :if
         cond, t, f = *value
-        if f && simple_value?(t) && simple_value?(f)
+        if f && simple_branch?(t) && simple_branch?(f)
           line("#{name} = #{ex(value)}")
         else
+          # Branches with statements (x = if c; tmp = a; tmp end): emit
+          # as `name = if ... end` -- Crystal takes if/case as an
+          # assignment RHS and yields each branch's last expression.
           emit_if_form(value, "#{name} = ")
         end
         return
@@ -896,7 +920,7 @@ module Crystalize
         stmt(f) unless guard_true
         return
       end
-      hoist_condition_assignment(cond)
+      cond = hoist_condition_assignment(cond)
       if f.nil? && simple_stmt?(t)
         negated = negation?(cond)
         # `module Diff; end unless defined? Diff` guards double-loading:
@@ -918,12 +942,15 @@ module Crystalize
         @narrowed.pop(@narrowed.size - narrowed_before)
         return
       end
-      emit_if_form(node, nil)
+      # cond may be rewritten by the hoist above (assignment in the
+      # condition); pass the rewritten node down so the condition is
+      # not hoisted twice.
+      emit_if_form(Parser::AST::Node.new(:if, [cond, t, f]), nil)
     end
 
     def emit_if_form(node, prefix)
       cond, t, f = *node
-      hoist_condition_assignment(cond)
+      cond = hoist_condition_assignment(cond)
       # `if block ... else ALT end` (value-block param): the then-branch
       # maps over the generic Proc -- cast its result to the
       # alternative branch's type.
@@ -932,12 +959,18 @@ module Crystalize
          @current_block_param == cond.children[0].to_s
         @block_branch_cast = ex(f)
       end
-      line("#{prefix}if #{cond_expr(cond, t, f)}")
+      @cond_depth += 1
+      cond_s = cond_expr(cond, t, f)
+      @cond_depth -= 1
+      line("#{prefix}if #{cond_s}")
       indent { stmts(t) }
       while f
         if f.type == :if
           c2, t2, f2 = *f
-          line("elsif #{cond_expr(c2, t2, f2)}")
+          @cond_depth += 1
+          elsif_s = cond_expr(c2, t2, f2)
+          @cond_depth -= 1
+          line("elsif #{elsif_s}")
           indent { stmts(t2) }
           f = f2
         else
@@ -952,7 +985,10 @@ module Crystalize
 
     def emit_loop(node, kw)
       cond, body = *node
-      line("#{kw} #{ex(cond)}")
+      @cond_depth += 1
+      cond_s = ex(cond)
+      @cond_depth -= 1
+      line("#{kw} #{cond_s}")
       indent { stmts(body) }
       line("end")
     end
@@ -966,7 +1002,10 @@ module Crystalize
         whens = rest.select { |w| w.type == :when }
         els = rest.find { |w| w.type != :when }
         whens.each_with_index do |w, i|
+          # Subjectless case: when-conditions test plain truthiness.
+          @cond_depth += 1
           conds = w.children[0...-1].map { |c| ex(c) }.join(" || ")
+          @cond_depth -= 1
           keyword = i.zero? ? "if" : "elsif"
           line("#{prefix}#{keyword} #{conds}") if i.zero?
           line("#{keyword} #{conds}") unless i.zero?
@@ -1076,6 +1115,24 @@ module Crystalize
 
     def emit_send_stmt(node)
       recv, meth, *args = *node
+      # $LOAD_PATH manipulation has no Crystal equivalent (requires are
+      # file-relative there); the statement converts to a note.
+      if recv && recv.type == :gvar && recv.children[0].to_s == "$LOAD_PATH" &&
+         %i[unshift <<].include?(meth)
+        line("# crystalize: $LOAD_PATH manipulation dropped (line #{line_of(node)})")
+        return
+      end
+      if recv.nil? && meth == :instance_variable_set && (name = static_ivar_name(args[0])) && args[1]
+        line("#{name} = #{ex(args[1])}")
+        return
+      end
+      if recv.nil? && meth == :instance_variable_get && (name = static_ivar_name(args[0]))
+        line(name)
+        return
+      end
+      if %i[send public_send].include?(meth) && (rewritten = rewrite_static_send(node, meth, args))
+        return emit_send_stmt(rewritten)
+      end
       if recv.nil? && ATTR_MAP.key?(meth) && args.all? { |a| a.type == :sym }
         line("#{ATTR_MAP[meth]} #{args.map { |a| a.children[0] }.join(", ")}")
         return
@@ -1173,7 +1230,11 @@ module Crystalize
         # Ruby's []= auto-extends the array with nils on out-of-bounds
         # indexes; Crystal raises IndexError.
         return if emit_oob_write(recv, recv_s, key, value_s)
-        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv)
+        # DynArray-маршрутизированный получатель: DynArray#[]= принимает
+        # nil (Ruby хранит nil), not_nil! не нужен и уронил бы легальную
+        # запись nil.
+        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv) &&
+           !dyn_routed_recv?(recv)
           # Assigning a nilable value to a typed Crystal array needs not_nil!
           # (a literal nil is an explicit Ruby nil store, not a nilable read).
           value_s = "#{value_s}.not_nil!"
@@ -1195,6 +1256,8 @@ module Crystalize
     # the caller should write plainly. force: recursive arrays are
     # nilable by construction (auto-extend).
     def emit_oob_write(recv, recv_s, key, value_str, force: false)
+      # DynArray#[]= авто-расширяется сам — цикл не нужен.
+      return false if dyn_routed_recv?(recv)
       at = @inf.type(recv).find { |t| t.is_a?(Inference::ArrayT) }
       return false unless at && %i[lvar ivar].include?(recv.type) &&
                           !hash_typed_recv?(recv)
@@ -1267,8 +1330,16 @@ module Crystalize
         [node.type.to_s, 100]
       when :lvar, :arg
         [id(node.children[0]), 100]
-      when :ivar, :gvar, :cvar
+      when :ivar, :cvar
         [id(node.children[0]), 100]
+      when :gvar
+        # Globals with equivalents map to Crystal constants; the analyzer
+        # refuses every other $global, so this raise is a backstop.
+        name = node.children[0].to_s
+        unless GLOBALS.key?(name)
+          raise UnsupportedError, "global variable #{name} has no Crystal equivalent (line #{line_of(node)})"
+        end
+        [GLOBALS[name], 100]
       when :self
         ["self", 100]
       when :const
@@ -1308,7 +1379,9 @@ module Crystalize
         [emit_hash(node), 100]
       when :if
         cond, t, f = *node
+        @cond_depth += 1
         cond_s = pred_cond_str(cond, t, f) || ex(cond, 11)
+        @cond_depth -= 1
         ["#{cond_s} ? #{ex(t, 10)} : #{ex(f, 10)}", 10]
       when :and
         left = node.children[0]
@@ -1338,13 +1411,76 @@ module Crystalize
         [node.children.empty? ? "yield" : "yield(#{args_str(node.children)})", 90]
       when :defined?
         raise UnsupportedError, "defined? is not supported (line #{line_of(node)})"
+      when :lvasgn, :ivasgn
+        # Assignment as an expression: `return @flag = true`.
+        name, value = node.children
+        ["#{name} = #{ex(value)}", 100]
+      when :or_asgn, :and_asgn
+        # `x ||= y` / `x &&= y`: Crystal has the same operators, and
+        # accepts them in expression position (verified on 1.22). The
+        # lhs is an assign node with only a name (no value child), so
+        # it goes through assign_target like the statement branch.
+        op = node.type == :or_asgn ? "||=" : "&&="
+        ["#{assign_target(node.children[0])} #{op} #{ex(node.children[1])}", 100]
+      when :match_with_lvasgn
+        # `/re/ =~ str`: the regexp-on-left form of String#=~.
+        re, target = node.children
+        unless re && re.type == :regexp && target
+          raise UnsupportedError, "=~ with a non-regexp operand is not convertible (line #{line_of(node)})"
+        end
+        build_regex_match(target, re)
       else
         raise UnsupportedError, "cannot emit expression node :#{node.type} (line #{line_of(node)})"
       end
     end
 
+    # Static metaprogramming: obj.send(:name, ...) with a literal name
+    # becomes obj.name(...); instance_variable_get(:@x) and
+    # instance_variable_set(:@x, v) on self become direct ivar access.
+    def rewrite_static_send(node, meth, args)
+      recv = node.children[0]
+      target = args[0] && %i[sym str].include?(args[0].type) ? args[0].children[0].to_s : nil
+      return nil unless target
+      unless target.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*[?!=]?\z/)
+        raise UnsupportedError, "##{meth}(:#{target}) has a special method name with no direct-call form (line #{line_of(node)})"
+      end
+      Parser::AST::Node.new(:send, [recv, target.to_sym, *args[1..-1]])
+    end
+
+    def static_ivar_name(arg)
+      s = arg && %i[sym str].include?(arg.type) ? arg.children[0].to_s : nil
+      s && s.match?(/\A@[a-zA-Z_][a-zA-Z0-9_]*\z/) ? s : nil
+    end
+
     def build_send(node)
       recv, meth, *args = *node
+
+      # A recognized `opts[:k]` / `opts.fetch(:k)` read of a **opts
+      # parameter becomes the parameter reference (the hash no longer
+      # exists in the emitted code).
+      if (k = @inf.kwrest_read(node))
+        return [k, 100]
+      end
+
+      # `str =~ /re/`: String#=~ (the regexp-on-left form is the
+      # match_with_lvasgn node in build).
+      if meth.to_s == "=~"
+        unless args.size == 1 && args[0].type == :regexp
+          raise UnsupportedError, "=~ with a non-regexp operand is not convertible (line #{line_of(node)})"
+        end
+        return build_regex_match(recv, args[0])
+      end
+
+      if %i[send public_send].include?(meth) && (rewritten = rewrite_static_send(node, meth, args))
+        return build_send(rewritten)
+      end
+
+      if recv.nil? && meth == :instance_variable_get && (name = static_ivar_name(args[0]))
+        return [name, 100]
+      end
+      if recv.nil? && meth == :instance_variable_set && (name = static_ivar_name(args[0])) && args[1]
+        return ["(#{name} = #{ex(args[1])})", 100]
+      end
 
       return build_kernel_call(node, meth, args) if recv.nil?
 
@@ -1380,7 +1516,10 @@ module Crystalize
           return ["#{recv_s} = #{recv_s}[0, #{narrowed_ex(key)}] + #{ex(value)} + #{recv_s}[(#{narrowed_ex(key)} + 1)..-1]", 5]
         end
         value_s = ex(value)
-        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv)
+        # DynArray-маршрутизированный получатель: not_nil! не нужен
+        # (DynArray#[]= принимает nil) и уронил бы легальную запись nil.
+        if value && value.type != :nil && @inf.nilable?(value) && !hash_typed_recv?(recv) &&
+           !dyn_routed_recv?(recv)
           value_s = "#{value_s}.not_nil!"
         end
         return ["#{recv_s}[#{ex(key)}] = #{value_s}", 5]
@@ -1495,7 +1634,16 @@ module Crystalize
                     !%i[irange erange].include?(args[0].type) &&
                     t0.include?(:string) &&
                     t0.any? { |t| t.is_a?(Inference::ArrayT) }
-        read_s = @inf.hash_unknown_read[node] || rat || mixed_seq ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
+        # Гетерогенный массив: чтение вне границ у Ruby возвращает nil,
+        # Crystal бросает IndexError — используем []?. Переменные,
+        # маршрутизированные в DynArray, исключены: DynArray#[] уже
+        # nil-safe (и []? у него нет).
+        hetero_oob = !dyn_routed_recv?(recv) && args.size == 1 && args[0] &&
+                     !%i[irange erange].include?(args[0].type) &&
+                     t0.any? { |t| t.is_a?(Inference::ArrayT) &&
+                              @inf.hetero_array?(t) &&
+                              !@inf.recursive_array_elem(t) }
+        read_s = @inf.hash_unknown_read[node] || rat || mixed_seq || hetero_oob ? "#{recv_s}[#{key_s}]?" : "#{recv_s}[#{key_s}]"
         return [read_s, 90]
       end
 
@@ -1914,8 +2062,21 @@ module Crystalize
       end
 
       if def_node
-        @inf.kwargs_params(def_node).each do |key, default|
+        dissolved = @inf.kwargs_params(def_node)
+        # Crystal forbids positional params after defaulted ones: emit
+        # the required dissolved keys first (order within each group is
+        # preserved; named calls bind by name).
+        (dissolved.select { |_k, d| d.nil? } +
+         dissolved.reject { |_k, d| d.nil? }).each do |key, default|
           kwrest << (default ? "#{key} = #{ex(default)}" : key.to_s)
+        end
+        if (exp = @inf.kwargs_expand(def_node))
+          raise UnsupportedError, "#{exp[:refuse]} (line #{line_of(def_node)})" if exp[:refuse]
+          # Expanded forwarding signature: the wrapper's named params are
+          # the union of its targets' kwargs keys and the keys it reads.
+          exp[:params].each do |key, default|
+            named << (default ? "#{key} = #{ex(default)}" : key.to_s)
+          end
         end
       end
 
@@ -1953,6 +2114,9 @@ module Crystalize
          args.last.children[0] && args.last.children[0].type != :sym
         return (args[0...-1].map { |a| ex(a) } + [ex(args.last.children[0])]).join(", ")
       end
+      if !args.empty? && args.last.type == :hash && kwsplat_in_hash?(args.last)
+        return emit_kwrest_forward_args(args)
+      end
       if !args.empty? && args.last.type == :hash && symbol_keyed_hash?(args.last) &&
          @inf.kwargs_method?(meth)
         pos = args[0...-1].map { |a| ex(a) }
@@ -1963,6 +2127,31 @@ module Crystalize
       else
         args_str(args)
       end
+    end
+
+    def kwsplat_in_hash?(node)
+      node.type == :hash && node.children.any? { |c| c.type == :kwsplat }
+    end
+
+    # `T.m(**opts, extra: v)` in a classified forwarding def: the opts
+    # splat becomes explicit named args (one per target key); the extra
+    # literal pairs stay as named args (a pair key shadowing a target
+    # key wins, mirroring Ruby's later-key-over-splat merge).
+    def emit_kwrest_forward_args(args)
+      hash_node = args.last
+      pos = args[0...-1].map { |a| ex(a) }
+      keys = @inf.kwrest_forward_keys(hash_node)
+      if keys.nil?
+        raise UnsupportedError, "cannot forward **splat: no known kwargs signature for this call (line #{line_of(hash_node)})"
+      end
+      extra = {}
+      hash_node.children.each do |c|
+        next unless c.type == :pair && c.children[0].type == :sym
+        extra[c.children[0].children[0].to_s] = ex(c.children[1])
+      end
+      kw = keys.map { |k| extra.key?(k) ? "#{k}: #{extra[k]}" : "#{k}: #{k}" }
+      extra.each { |k, v| kw << "#{k}: #{v}" unless keys.include?(k) }
+      (pos + kw).join(", ")
     end
 
     def symbol_keyed_hash?(hash_node)
@@ -2098,10 +2287,63 @@ module Crystalize
       ex(cond)
     end
 
+    # String#=~ / regexp-on-left =~: conditional position needs a
+    # boolean (Ruby's index-or-nil is truthy exactly when the regexp
+    # matched, 0 included); value position needs the index-or-nil
+    # itself (MatchData#begin(0)).
+    def build_regex_match(recv, re_node)
+      t = recv ? @inf.type(recv) : []
+      # Unknown-typed receivers are allowed: Ruby's =~ needs a String-like
+      # receiver at runtime, and the emitted .match call fails loudly in
+      # Crystal when it isn't one.
+      unless t.include?(:string) || t.include?(:unknown)
+        raise UnsupportedError, "=~ matching needs a String receiver (line #{line_of(re_node)})"
+      end
+      recv_s = ex(recv, 90)
+      re_s = ex(re_node, 90)
+      if @cond_depth > 0
+        ["!#{recv_s}.match(#{re_s}).nil?", 90]
+      else
+        ["#{recv_s}.match(#{re_s}).try(&.begin(0))", 90]
+      end
+    end
+
+    # Assignment in a condition: `if (x = f)` or `if (x = f) && rest` --
+    # hoist `x = f` above the branch and hand back a rewritten condition
+    # that tests the variable, so Crystal narrows it in `x && rest`.
     def hoist_condition_assignment(cond)
-      return unless cond && cond.type == :lvasgn
-      name, value = *cond
-      line("#{id(name)} = #{value ? ex(value) : "nil"}")
+      return cond unless cond.is_a?(Parser::AST::Node)
+      if %i[and or].include?(cond.type)
+        l = cond.children[0]
+        # Parenthesized assignment: (x = f) parses as begin(lvasgn).
+        l = l.children[0] if l.type == :begin && l.children.size == 1
+        if l.type == :lvasgn && l.children[1]
+          hoist_condition_assignment(l)
+          left = Parser::AST::Node.new(:lvar, [l.children[0]])
+          return Parser::AST::Node.new(cond.type, [left, *cond.children[1..-1]])
+        end
+        # Assignment on the right: `a and (y = f)` runs f only when a is
+        # truthy -- hoist as a ternary so the call stays conditional, and
+        # narrow on the variable: `y = a ? f : nil; a && y`.
+        r = cond.children[1]
+        r = r.children[0] if r && r.type == :begin && r.children.size == 1
+        if r && r.type == :lvasgn && r.children[1] && r.children[0]
+          name, value = r.children
+          line("#{id(name)} = #{ex(l, 11)} ? #{cond.type == :and ? ex(value, 10) : "nil"} : #{cond.type == :and ? "nil" : ex(value, 10)}")
+          left = l
+          if l.type == :lvasgn
+            left = Parser::AST::Node.new(:lvar, [l.children[0]])
+          elsif l.type == :begin && l.children.size == 1 && l.children[0].type == :lvasgn
+            left = Parser::AST::Node.new(:lvar, [l.children[0].children[0]])
+          end
+          return Parser::AST::Node.new(cond.type, [left, Parser::AST::Node.new(:lvar, [name])])
+        end
+      end
+      if cond.type == :lvasgn
+        name, value = *cond
+        line("#{id(name)} = #{value ? ex(value) : "nil"}")
+      end
+      cond
     end
 
     def simple_stmt?(node)
@@ -2110,6 +2352,13 @@ module Crystalize
 
     def simple_value?(node)
       %i[int float str dstr sym true false nil lvar ivar const array hash send csend block begin].include?(node.type)
+    end
+
+    # A branch value is compact (ternary) only if it holds no statement
+    # nodes; `begin` counts as simple, but only when every child is.
+    def simple_branch?(node)
+      return false unless node
+      node.type == :begin ? node.children.all? { |c| c.is_a?(Parser::AST::Node) && simple_value?(c) } : simple_value?(node)
     end
 
     def single_expr_stmt?(body)
@@ -2136,6 +2385,84 @@ module Crystalize
       end
     end
 
+    # Переменные, маршрутизированные в Ruby::V2::DynArray: гетерогенный
+    # массив присваивается переменной, и этой переменной позже присваивается
+    # []= — авто-расширение Ruby с nil невыразимо union'ом Crystal (в
+    # Array(Int32 | String) нельзя запушить nil).
+    def dyn_routed_assign?(name, value)
+      return false unless value && value.type == :array
+      @inf.oob_write_name?(name) && het_array_node?(value)
+    end
+
+    def dyn_routed_recv?(recv)
+      return false unless recv && %i[lvar ivar].include?(recv.type)
+      @inf.oob_write_name?(recv.children[0].to_s) && het_array_node?(recv)
+    end
+
+    # Чисто гетерогенный тип массива: единственный член ArrayT, не
+    # рекурсивный.
+    def het_array_node?(node)
+      t = @inf.type(node)
+      t.size == 1 && t[0].is_a?(Inference::ArrayT) &&
+        @inf.hetero_array?(t[0]) && !@inf.recursive_array_elem(t[0])
+    end
+
+    def emit_dyn_assign(target, value)
+      ruby_compat!
+      if value.children.empty?
+        line("#{target} = #{SHARD_NS}::DynArray.new")
+      elsif value.children.all? { |c| dyn_compatible?(c) }
+        line("#{target} = #{SHARD_NS}::DynArray.new(#{dyn_array_expr(value)})")
+      else
+        # Дети вне Dyn (объекты, Hash, неизвестные типы) — боксинг
+        # через <<: аннотированный литерал `[obj] of Dyn` не компилируется
+        # (obj — не член union Dyn).
+        line("#{target} = #{SHARD_NS}::DynArray.new")
+        value.children.each { |c| line("#{target} << #{ex(c, 41)}") }
+      end
+    end
+
+    # Dyn-совместим: скаляры из union Dyn и вложенные массивы, дети
+    # которых рекурсивно совместимы.
+    def dyn_compatible?(node)
+      case node.type
+      when :array
+        node.children.all? { |c| dyn_compatible?(c) }
+      when :int, :float, :str, :dstr, :true, :false, :nil
+        true
+      else
+        t = @inf.type(node)
+        t.size == 1 && %i[int int64 float string bool nil char].include?(t[0])
+      end
+    end
+
+    # Литерал DynArray: вложенные массивы аннотируются `of Ruby::V2::Dyn`
+    # (Array инвариантен относительно членов union — голый литерал в него
+    # не влезет); гетерогенные вложенные литералы становятся вложенными
+    # DynArray.
+    def dyn_array_expr(node)
+      "[#{dyn_array_parts(node).join(", ")}] of #{SHARD_NS}::Dyn"
+    end
+
+    def dyn_array_parts(node)
+      node.children.map do |c|
+        if c.type == :array
+          if c.children.empty?
+            "[] of #{SHARD_NS}::Dyn"
+          else
+            at = @inf.type(c).find { |x| x.is_a?(Inference::ArrayT) }
+            if at && @inf.hetero_array?(at)
+              "#{SHARD_NS}::DynArray.new(#{dyn_array_expr(c)})"
+            else
+              dyn_array_expr(c)
+            end
+          end
+        else
+          ex(c)
+        end
+      end
+    end
+
     def emit_array(node)
       if node.children.empty?
         at = @inf.arr_typed[node]
@@ -2146,12 +2473,31 @@ module Crystalize
         end
         collapse = at && !@inf.arr_multi_pusher?(at) && !@inf.arr_exact_instance_push?(at)
         t = at ? container_type_name(at.elem - [:unknown], collapse_instances: collapse) : nil
-        raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})" unless t
+        unless t
+          # A literal that never receives an element stays empty for good:
+          # `[] of Nil` compiles and is indistinguishable in Ruby usage
+          # (size, empty?, each -- nothing to iterate).
+          return "[] of Nil" if at && at.elem.empty?
+          raise UnsupportedError, "cannot infer the element type of an empty array literal (line #{line_of(node)})"
+        end
         return "[] of #{t}"
       end
       # Tuple-returning method: emit a positional-type tuple literal so
       # `a, b = m()` destructuring gives each target its own type.
       return "{#{node.children.map { |c| ex(c) }.join(", ")}}" if @inf.tuple_array?(node)
+      # Гетерогенный литерал: если последующие << добавили в union новый
+      # тип — аннотируем полным union'ом, иначе Crystal выведет тип из
+      # элементов самого литерала и отклонит push нового типа
+      # ("expected (Int32 | Nil), not String").
+      at = @inf.type(node).find { |x| x.is_a?(Inference::ArrayT) }
+      if at && !@inf.recursive_array_elem(at) && @inf.hetero_array?(at)
+        child_types = node.children.flat_map { |c| @inf.type(c) }
+        if (at.elem - [:unknown] - child_types).any?
+          collapse = !@inf.arr_multi_pusher?(at) && !@inf.arr_exact_instance_push?(at)
+          t = container_type_name(at.elem - [:unknown], collapse_instances: collapse)
+          return "[#{node.children.map { |c| ex(c) }.join(", ")}] of #{t}" if t
+        end
+      end
       "[#{node.children.map { |c| ex(c) }.join(", ")}]"
     end
 
@@ -2183,6 +2529,9 @@ module Crystalize
     end
 
     def emit_hash(node)
+      if node.children.any? { |c| c.type == :kwsplat }
+        raise UnsupportedError, "**splat inside a hash literal has no Crystal equivalent here (line #{line_of(node)})"
+      end
       if node.children.empty?
         if (ht = @inf.hash_empty[node])
           keys = ht.key_types - [:unknown]
@@ -2294,18 +2643,23 @@ module Crystalize
       end
     end
 
-    def union_type_name(union)
+    # seen (by identity) guards against self-referential element unions:
+    # recursive arrays go through generated link classes, not through
+    # an infinitely nested Array(...) type.
+    def union_type_name(union, seen = {}.compare_by_identity)
       names = Array(union).map do |t|
         if t.is_a?(Symbol)
           TYPE_NAMES[t]
         elsif t.is_a?(Inference::ArrayT)
-          "Array(#{union_type_name(t.elem)})"
+          next nil if seen[t]
+          seen[t] = true
+          "Array(#{union_type_name(t.elem, seen)})"
         elsif t.is_a?(Inference::HashT)
-          "Hash(#{union_type_name(t.key_types)}, #{union_type_name(union(t.values, t.default))})"
+          next nil if seen[t]
+          seen[t] = true
+          "Hash(#{union_type_name(t.key_types, seen)}, #{union_type_name(union(t.values, t.default), seen)})"
         elsif t.is_a?(Inference::InstanceT)
           t.path
-        elsif t.is_a?(Inference::ProcT)
-          nil
         else
           nil
         end

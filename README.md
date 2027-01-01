@@ -13,7 +13,10 @@ shard (`Ruby::V2` namespace = pre-3.4 Ruby semantics), which reproduces
 Ruby behavior (inspect, Float#round, Integer(), format, Time/Date,
 MT19937 Random, Struct, catch/throw) with parity verified against real
 Ruby. Whatever the shard lacks gets patched there; the converter just
-emits the calls.
+emits the calls. Heterogeneous arrays are no exception: when a mixed-type
+array needs Ruby container semantics (auto-extending `[]=`, nil reads past
+the end), it is routed to the shard's `Ruby::V2::DynArray`; homogeneous
+ones stay typed Crystal arrays.
 
 This is a complete rewrite of the old `crystalize` gem. The previous
 implementation is preserved in the git history; the new code starts from
@@ -49,6 +52,19 @@ through. The output is a runnable Crystal project: `shard.yml` wires
 the `ruby_cr` dependency, files that need compat get
 `require "ruby"`. Files with unsupported constructs are refused with
 file:line diagnostics; the rest of the project still converts.
+
+Check convertibility without writing anything (dry run):
+
+    crystalize --is-convertible file.rb
+    crystalize --is-convertible project_dir/
+
+A single file prints `convertible` (exit 0) or the diagnostics and
+`NOT convertible` (exit 1). A directory prints a tree of the project
+where every `.rb` file is marked green `✓` (convertible) or red `✗`
+(refused, with its diagnostics listed under the file); other files are
+listed for context. Exit code is 0 only if the whole project
+converts. Colors are disabled when stdout is not a TTY or `NO_COLOR`
+is set.
 
 ## Status
 
@@ -95,6 +111,11 @@ Implemented so far:
   same way), out-of-bounds reads of polymorphic sequences return nil
   (`[]?`), and String-or-Array `<<` dispatches through the shard
   (`Ruby.shovel`).
+- Emulation stops where it would cost speed: typed non-nilable arrays
+  (`a = [1, "x"]`) keep their tight element type, so an out-of-bounds
+  `[]=` or `[]` raises IndexError at run time instead of Ruby's
+  auto-extend/nil. Deliberate trade-off: run-time crash over
+  `Nil`-widened element unions and blanket `[]?` reads.
 - Type-driven rewrites: integer `/` -> `//`, `[] of T` for empty
   arrays, `Hash(K, V).new` for default hashes, `.not_nil!` for nilable
   uses, `.as(T)` for union arithmetic, `[]?` for missing hash keys.
