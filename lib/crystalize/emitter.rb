@@ -25,6 +25,10 @@ module Crystalize
     SHARD_NS = "Ruby::V2"
 
     # Ruby identifiers that collide with Crystal-only keywords.
+    # Untyped splat-rewrite params: Ruby values are dynamic; a wide
+    # union keeps Crystal inference working.
+    FALLBACK_PARAM_TYPE = "Int32 | Int64 | String | Bool | Nil"
+
     CRYSTAL_KEYWORDS = %w[enum union lib annotation spawn abstract select pointer typeof sizeof
                            instance_sizeof offsetof out self_].freeze
 
@@ -80,6 +84,7 @@ module Crystalize
       @inline_guarded_yield = false
       @link_classes = {} # ArrayT => class name (recursive arrays)
       @link_class_defs = [] # generated class source lines
+      @block_branch_cast = nil
     end
 
     # True when the output calls into the ruby.cr shard and needs
@@ -176,10 +181,21 @@ module Crystalize
       when :zsuper then line("super")
       when :break then line("break")
       when :next then line("next")
-      when :undef, :alias, :alias_method
-        # Crystal has no method removal/aliasing: documented deviation,
-        # the method stays defined (or keeps its original name).
-        line("# crystalize: #{node.type} dropped (line #{line_of(node)})")
+      when :undef
+        # Crystal has no method removal: documented deviation.
+        line("# crystalize: undef dropped (line #{line_of(node)})")
+      when :alias, :alias_method
+        new_name, old_name = *node.children
+        if new_name.is_a?(Symbol) && old_name.is_a?(Symbol) &&
+           !(new_name.to_s =~ /\A[A-Z]/)
+          target = @in_sclass || @inf.module_function?(old_name) ? "self.#{old_name}" : old_name.to_s
+          prefix = @in_sclass ? "self." : ""
+          line("def #{prefix}#{new_name}(*__args)")
+          indent { line("#{target}(*__args)") }
+          line("end")
+        else
+          line("# crystalize: alias #{new_name} -> #{old_name} (uppercase: calls rewritten)")
+        end
       when :for then emit_for(node)
       else
         line(ex(node))
@@ -409,8 +425,9 @@ module Crystalize
           @splat_params[node.children[1].children[0].children[0].to_s] = arity
           params = (0...arity).map do |i|
             ev = @inf.init_param_evidence(@class_stack.last, i)
-            t = ev && !ev.empty? ? union_type_name(ev) : nil
-            t ? "__arg#{i} : #{t}" : "__arg#{i}"
+            t = ev && !ev.empty? && (ev - %i[unknown]).any? ? union_type_name(ev - [:unknown]) : nil
+            t = "String | Char" if t == "String"
+            t ? "__arg#{i} : #{t}" : "__arg#{i} : #{FALLBACK_PARAM_TYPE}"
           end
           line("#{visibility_prefix}def initialize(#{params.join(", ")})")
           emit_def_body(body)
@@ -613,9 +630,50 @@ module Crystalize
       @visibility = nil
       line("class #{const_str(name_node)}#{super_node ? " < #{const_str(super_node)}" : ""}")
       indent { stmts(body) }
+      # Instance-or-class dispatch (X.new rescue X): the class member of
+      # the union needs the instance methods as class stubs. The class
+      # path only runs for classes that fail to instantiate -- for the
+      # others the stubs are unreachable.
+      if @inf.dispatch_class?(const_path(name_node))
+        emit_dispatch_stubs(body)
+      end
       @class_stack.pop
       @visibility = outer_visibility
       line("end")
+    end
+
+    def emit_dispatch_stubs(body)
+      defs = []
+      attr_names = []
+      collect = lambda do |n|
+        next unless n.is_a?(Parser::AST::Node)
+        if n.type == :def
+          defs << n
+        elsif n.type == :send && n.children[0].nil? &&
+              %i[attr_reader attr_writer attr_accessor].include?(n.children[1]) &&
+              n.children[2..-1].all? { |a| a.type == :sym }
+          n.children[2..-1].each { |a| attr_names << a.children[0] }
+        elsif n.type == :begin
+          n.children.each { |c| collect.call(c) }
+        end
+      end
+      collect.call(body)
+      defs.each do |d|
+        name = d.children[0]
+        params = def_params(d, d.children[1])
+        line
+        line("# crystalize: class-level dispatch stub (instance-or-class union)")
+        line("def self.#{name}(#{params.join(", ")})")
+        indent { line(%(raise Exception.new("class dispatch stub: #{name}"))) }
+        line("end")
+      end
+      attr_names.each do |name|
+        line
+        line("# crystalize: class-level dispatch stub (instance-or-class union)")
+        line("def self.#{name}")
+        indent { line(%(raise Exception.new("class dispatch stub: #{name}"))) }
+        line("end")
+      end
     end
 
     def emit_module(node)
@@ -824,6 +882,14 @@ module Crystalize
     def emit_if_form(node, prefix)
       cond, t, f = *node
       hoist_condition_assignment(cond)
+      # `if block ... else ALT end` (value-block param): the then-branch
+      # maps over the generic Proc -- cast its result to the
+      # alternative branch's type.
+      outer_cast = @block_branch_cast
+      if f && cond && cond.type == :lvar &&
+         @current_block_param == cond.children[0].to_s
+        @block_branch_cast = ex(f)
+      end
       line("#{prefix}if #{cond_expr(cond)}")
       indent { stmts(t) }
       while f
@@ -839,6 +905,7 @@ module Crystalize
         end
       end
       line("end")
+      @block_branch_cast = outer_cast
     end
 
     def emit_loop(node, kw)
@@ -931,6 +998,16 @@ module Crystalize
         indent { stmts(body) }
       end
       line("end")
+      # Maps over the generic value-block Proc cannot infer their return
+      # type; cast to the alternative branch's type (the branch only
+      # runs when a block was actually passed).
+      if @block_branch_cast && call.type == :call_check
+        # placeholder
+      end
+      if @block_branch_cast && call.type == :send && call.children[1] == :map &&
+         value_block_param_used?(body)
+        @lines[-1] = "end.as(typeof(#{@block_branch_cast}))"
+      end
     end
 
     # Ruby destructures array elements into multiple block parameters
@@ -961,10 +1038,21 @@ module Crystalize
         line("#{ATTR_MAP[meth]} #{args.map { |a| a.children[0] }.join(", ")}")
         return
       end
-      # Crystal has no method aliasing: alias_method(:x, :y) dropped
-      # as a documented deviation.
-      if recv.nil? && meth == :alias_method
-        line("# crystalize: alias_method #{args_str(args)} dropped")
+      # alias_method :new_name, :old_name: forwarding method (Crystal
+      # has no aliasing, but a def that calls the old one works).
+      if recv.nil? && meth == :alias_method && args.size == 2 &&
+         args.all? { |a| a.type == :sym }
+        new_name = args[0].children[0]
+        old_name = args[1].children[0]
+        unless new_name.to_s =~ /\A[A-Z]/
+          target = @in_sclass || @inf.module_function?(old_name) ? "self.#{old_name}" : old_name.to_s
+          prefix = @in_sclass ? "self." : ""
+          line("def #{prefix}#{new_name}(*__args)")
+          indent { line("#{target}(*__args)") }
+          line("end")
+        else
+          line("# crystalize: alias #{new_name} -> #{old_name} (uppercase methods are illegal; calls rewritten)")
+        end
         return
       end
       if recv.nil? && meth == :module_function
@@ -999,6 +1087,10 @@ module Crystalize
         indent { line("puts(line)") }
         line("end")
         return
+      end
+      if meth == :call && recv && recv.type == :lvar &&
+         @current_block_param == recv.children[0].to_s && @block_branch_cast
+        return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)}).as(Nil)", 90]
       end
       if meth == :[]=
         recv, _m, key, value = *node
@@ -1177,6 +1269,10 @@ module Crystalize
       end
 
       # Index assignment in expression position (e.g. modifier-if bodies).
+      if meth == :call && recv && recv.type == :lvar &&
+         @current_block_param == recv.children[0].to_s && @block_branch_cast
+        return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)}).as(Nil)", 90]
+      end
       if meth == :[]=
         recv, _m, key, value = *node
         recv_s = nilsafe_recv_str(recv, :[]=)
@@ -1238,6 +1334,10 @@ module Crystalize
         return build_operator(recv, meth, args[0])
       end
 
+      if meth == :call && recv && recv.type == :lvar &&
+         @current_block_param == recv.children[0].to_s && @block_branch_cast
+        return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)}).as(Nil)", 90]
+      end
       if meth == :[]
         # Recursive-array element access: link[0] -> .a0
         lt = @inf.type(recv).find { |t| t.is_a?(Inference::LinkT) }
@@ -1251,11 +1351,20 @@ module Crystalize
         # Ruby Proc#[] on the value-block parameter -> .call
         if recv && recv.type == :lvar &&
            @current_block_param == recv.children[0].to_s
-          return ["#{id(recv.children[0])}.not_nil!.call(#{args_str(args)})", 90]
+          call_s = "#{id(recv.children[0])}.not_nil!.call(#{args_str(args)})"
+          # Inside a mapped block branch the generic Proc return cannot
+          # be inferred: cast (the branch only runs when a block exists).
+          call_s += ".as(Nil)" if @block_branch_cast
+          return [call_s, 90]
         end
         # Ruby String#[i] -> 1-char String; Crystal's -> Char. Use the
-        # 2-arg slice form to keep strings.
-        if @inf.type(recv).include?(:string) && args.size == 1
+        # 2-arg slice form for String-ish receivers (no ArrayT in the
+        # type: real arrays keep the 1-arg element read). Looks through
+        # .not_nil! wrappers.
+        probe = recv && recv.type == :send && recv.children[1] == :not_nil! ? recv.children[0] : recv
+        t0 = @inf.type(probe)
+        if t0.include?(:string) && (t0 - %i[string unknown char]).empty? &&
+           args.size == 1 && %i[int lvar].include?(args[0].type)
           return ["#{nilsafe_recv_str(recv, :[])}[#{narrowed_ex(args[0])}, 1]", 90]
         end
         recv_s = nilsafe_recv_str(recv, :[])
@@ -1270,8 +1379,13 @@ module Crystalize
       end
 
       name = METHOD_RENAME.fetch(meth, meth).to_s
+      # alias_method new_name, old_name: route calls to the target.
+      if (at = @inf.alias_target(meth))
+        name = METHOD_RENAME.fetch(at, at).to_s
+        arg_list = emit_call_args(at, args)
+      end
       recv_s = nilsafe_recv_str(recv, meth)
-      arg_list = emit_call_args(meth, args)
+      arg_list = emit_call_args(meth, args) unless @inf.alias_target(meth)
 
       # Ruby's s[i] is a 1-char String; Crystal's is a Char. Comparisons
       # with single-character string literals become Char comparisons.
@@ -1321,6 +1435,20 @@ module Crystalize
         return ["#{recv_s}.#{name}(#{ex(args[0].children[0].children[1])})", 90]
       end
 
+      # X.new(*array): Crystal splats need tuples. Known arity ->
+      # positional indexing of the array.
+      if meth == :new && args.size == 1 && args[0].type == :splat &&
+         recv && recv.type == :const
+        klass = recv.children[1].to_s
+        arity = @inf.init_arity(klass) ||
+                @inf.masgn_ivar_order.fetch(klass, {}).values.max&.+(1)
+        if arity && arity > 0
+          base = ex(args[0].children[0], 40)
+          positional = (0...arity).map { |i| "#{base}[#{i}]" }.join(", ")
+          return ["#{recv_s}.new(#{positional})", 90]
+        end
+      end
+
       # Ruby's .lazy chains map/select/first onto a lazy enumerator;
       # ruby.cr's eager Enumerator keeps the same results.
       if meth == :lazy && args.empty? && arrayish?(recv)
@@ -1359,6 +1487,13 @@ module Crystalize
       # Array#drop(n) -> slice from n to the end.
       if meth == :drop && args.size == 1 && args[0].type == :int
         return ["#{recv_s}[#{args[0].children[0]}..-1]", 90]
+      end
+
+      # Array#flatten(1): non-boxing flat_map idiom (ruby.cr's depth
+      # variant boxes into Any, which breaks typed elements).
+      if meth == :flatten && args.size == 1 && args[0].type == :int &&
+         args[0].children[0] == 1
+        return ["#{recv_s}.flat_map { |__x| __x.is_a?(Array) ? __x : [__x] }", 90]
       end
 
       # Comparable#between?(min, max) does not exist in Crystal.
@@ -1457,6 +1592,9 @@ module Crystalize
       when :proc, :lambda
         return ["#{meth}", 90]
       end
+      if (at = @inf.alias_target(meth))
+        return ["#{METHOD_RENAME.fetch(at, at)}#{args.empty? ? "" : "(#{emit_call_args(at, args)})"}", 90]
+      end
       ["#{meth}#{args.empty? ? "" : "(#{emit_call_args(meth, args)})"}", 90]
     end
 
@@ -1530,6 +1668,15 @@ module Crystalize
       # Ruby's n.times.map { } is an eager Array; Crystal's is lazy.
       result += ".to_a" if times_map_call?(call)
       [result, 90]
+    end
+
+    def value_block_param_used?(body)
+      find = lambda do |n|
+        next false unless n.is_a?(Parser::AST::Node)
+        next true if %i[lvar arg].include?(n.type) && n.children[0].to_s == @current_block_param
+        n.children.any? { |c| find.call(c) }
+      end
+      find.call(body)
     end
 
     def times_map_call?(call)
@@ -1947,6 +2094,19 @@ module Crystalize
       end
     end
 
+    def const_path(node)
+      return "" unless node
+      case node.type
+      when :const
+        base = node.children[0]
+        base ? "#{const_path(base)}::#{node.children[1]}" : node.children[1].to_s
+      when :cbase
+        ""
+      else
+        const_path(node.children[0])
+      end
+    end
+
     def const_base_name(node)
       case node.type
       when :const then node.children[1].to_s
@@ -1980,10 +2140,12 @@ module Crystalize
 
     # Int containers: plain Int arrays type as Int32 (Crystal literal
     # widening keeps writes working); arrays holding Int64 literals
-    # (and mixed unions) type as Int64.
+    # (and mixed unions) type as Int64. String containers include Char:
+    # Ruby's String#[i] produces 1-char Strings, Crystal's Char.
     def container_type_name(union)
       return "Int32" if union == [:int]
       return "Int64" if union == [:int64] || union == [:int, :int64]
+      return "String | Char" if union == [:string]
       union_type_name(union)
     end
 

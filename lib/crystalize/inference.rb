@@ -48,6 +48,9 @@ module Crystalize
       @value_block_methods = {} # method name => true (block used as value)
       @methods_owners = Hash.new { |h, k| h[k] = [] } # method name => [class names]
       @class_full_names = {} # terminal class name => full const path
+      @factory_methods = {} # method name => true (X.new rescue X)
+      @dispatch_classes = [] # full paths: X.new rescue X pattern unions
+      @alias_renames = {} # new method name => old method name
       @pending_proc_name = nil
       @hash_new = {}.compare_by_identity
       @hash_defproc = {}.compare_by_identity # Hash.new { |h, k| ... } blocks
@@ -131,6 +134,18 @@ module Crystalize
       @value_block_methods.key?(method_name.to_s)
     end
 
+    # alias_method new_name, old_name: call sites of new_name route to
+    # old_name (Crystal cannot define uppercase method names).
+    def alias_target(method_name)
+      @alias_renames[method_name]
+    end
+
+    # Classes in an instance-or-class dispatch union (X.new rescue X):
+    # need class-level stubs for their instance methods.
+    def dispatch_class?(full_path)
+      @dispatch_classes.include?(full_path)
+    end
+
     # A recursive array (linked structure stored in nested arrays):
     # returns the positional element types from the write literal.
     def recursive_array_elem(at)
@@ -186,6 +201,16 @@ module Crystalize
 
     def pre_scan(node)
       return unless node.is_a?(Parser::AST::Node)
+
+      # alias_method(:new_name, :old_name) pairs (for call rewriting).
+      if node.type == :send && node.children[0].nil? &&
+         node.children[1] == :alias_method && node.children.size == 4 &&
+         node.children[2].is_a?(Parser::AST::Node) && node.children[2].type == :sym &&
+         node.children[3].is_a?(Parser::AST::Node) && node.children[3].type == :sym
+        @alias_renames[node.children[2].children[0]] = node.children[3].children[0]
+      elsif node.type == :alias
+        @alias_renames[node.children[0]] = node.children[1]
+      end
 
       if node.type == :def
         @defs[node.children[0].to_s] ||= node
@@ -325,6 +350,16 @@ module Crystalize
         @t[node] = send_type(node, recv, meth, rest)
         record_kwargs_keys(meth.to_s, rest) if kwargs_method?(meth) && !rest.empty? &&
                                                rest.last.type == :hash && recv.nil?
+        # Factory call sites with class constants: those classes join the
+        # instance-or-class dispatch union.
+        if @factory_methods.key?(meth.to_s)
+          rest.each do |a|
+            if a.type == :const
+              path = const_path(a)
+              @dispatch_classes << path unless @dispatch_classes.include?(path)
+            end
+          end
+        end
         # Walk-time call evidence: typed arguments refine the callee's
         # parameters in the next inference pass.
         if @defs.key?(meth.to_s) && rest.any?
@@ -399,6 +434,11 @@ module Crystalize
       when :and, :or
         walk(node.children[0])
         walk(node.children[1])
+        # `x || Const` -- a class-valued default feeding a dispatch union.
+        if node.type == :or && node.children[1] && node.children[1].type == :const
+          path = const_path(node.children[1])
+          @dispatch_classes << path unless @dispatch_classes.include?(path)
+        end
         @t[node] = union(type(node.children[0]), type(node.children[1]))
       when :op_asgn
         lhs, _op, value = node.children
@@ -488,6 +528,18 @@ module Crystalize
       build_kwargs_info(node, mname, args_node)
       # &block used as a value (block[x] / block.call / if block):
       # Crystal blocks are mandatory, so this becomes positional.
+      # `def f(cb); cb.new; rescue; cb; end` -- instance-or-class return.
+      # The classes passed to f need class-level stubs for the union.
+      if body && body.type == :rescue
+        main = body.children[0]
+        rb = body.children[1]
+        if main && main.type == :send && main.children[1] == :new &&
+           main.children[0] && main.children[0].type == :lvar &&
+           rb && rb.children[2] && rb.children[2].type == :lvar &&
+           rb.children[2].children[0] == main.children[0].children[0]
+          @factory_methods[mname] = true
+        end
+      end
       block_arg = args_node.children.find { |a| a.type == :blockarg }
       if block_arg && body
         bname = block_arg.children[0].to_s
