@@ -1444,7 +1444,14 @@ module Crystalize
                 @inf.masgn_ivar_order.fetch(klass, {}).values.max&.+(1)
         if arity && arity > 0
           base = ex(args[0].children[0], 40)
-          positional = (0...arity).map { |i| "#{base}[#{i}]" }.join(", ")
+          positional = (0...arity).map do |i|
+            elem = "#{base}[#{i}]"
+            ev = @inf.init_param_evidence(klass, i)
+            t = ev && !ev.empty? && (ev - %i[unknown]).any? ? union_type_name(ev - [:unknown]) : nil
+            t = "String | Char" if t == "String"
+            t ||= FALLBACK_PARAM_TYPE
+            "#{elem}.as(#{t})"
+          end.join(", ")
           return ["#{recv_s}.new(#{positional})", 90]
         end
       end
@@ -2146,6 +2153,14 @@ module Crystalize
       return "Int32" if union == [:int]
       return "Int64" if union == [:int64] || union == [:int, :int64]
       return "String | Char" if union == [:string]
+      # Crystal cannot use uninstantiated generics in unions: Array(T)
+      # members fall back to the instance-or-string union.
+      if union.any? { |t| t.is_a?(Inference::InstanceT) } &&
+         union.any? { |t| t.is_a?(Symbol) && t != :unknown && t != :nil }
+        inst = union.select { |t| t.is_a?(Inference::InstanceT) }
+                    .map(&:path).uniq
+        return inst.join(" | ")
+      end
       union_type_name(union)
     end
 

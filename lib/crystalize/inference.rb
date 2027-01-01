@@ -65,7 +65,7 @@ module Crystalize
       # Multiple passes: argument types discovered in one pass refine the
       # parameter types of the next, so types propagate through call chains
       # (driver -> similarity -> word_letter_pairs -> hash keys).
-      5.times do
+      8.times do
         @t = {}.compare_by_identity
         @scopes = [{}]
         @ivars = {}
@@ -385,7 +385,31 @@ module Crystalize
         walk(f)
         @t[node] = union(t ? type(t) : [:nil], f ? type(f) : [:nil])
       when :case
-        node.children.each { |c| walk(c) }
+        subject = node.children[0]
+        # case/when Class-const narrowing: inside `when SomeClass`, the
+        # subject is an instance of that class.
+        subj_name = subject && subject.type == :lvar ? subject.children[0].to_s : nil
+        node.children.drop(1).each do |w|
+          next unless w && w.type == :when
+          conds = w.children[0...-1]
+          body = w.children[-1]
+          klass = conds.find { |c| c && c.type == :const }
+          # Only user classes narrow; builtins (Array, String, ...) are
+          # structural, not instance types.
+          kpath = klass ? const_path(klass) : nil
+          klass = nil if kpath && %w[Array Hash String Integer Float Symbol NilClass
+                                      TrueClass FalseClass Object Struct Exception
+                                      Comparable Enumerable Kernel Proc Range Regexp].include?(kpath)
+          if subj_name && klass && body
+            prev = @scopes.last[subj_name]
+            @scopes.last[subj_name] = [InstanceT.new(const_path(klass))]
+            walk(w)
+            @scopes.last[subj_name] = prev
+          else
+            walk(w)
+          end
+        end
+        walk(subject) if subject
         bodies = node.children.drop(1)
                         .map { |w| w && w.type == :when ? w.children.last : w }
                         .compact
