@@ -1,8 +1,8 @@
-# Crystalize
+# КРИСТАЛИЗАТОР
 
 A **Ruby to Crystal source-to-source converter, written in Ruby**.
 
-Ruby is fast to write, Crystal is fast to run. Crystalize takes working
+Ruby is fast to write, Crystal is fast to run. КРИСТАЛИЗАТОР takes working
 Ruby code and emits equivalent, idiomatic Crystal, so hot code can be
 moved to a compiled, statically typed language without rewriting it by
 hand.
